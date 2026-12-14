@@ -75,7 +75,8 @@ from .headless import (detect_blocked_views, format_blocked_views,
                        sample_recon_volume, crop_box_from_sample, crop_is_noop,
                        apply_crop, nsino_from_projections,
                        rows_from_projection, register_projections,
-                       aligned_path_of, ALIGN_SUFFIX)
+                       aligned_path_of, ALIGN_SUFFIX,
+                       recon_exe, is_recon_exe, resolve_backend, RECON_BACKENDS)
 from .claude_panel import ClaudePanel
 
 
@@ -478,6 +479,37 @@ class TomoGUI(QWidget):
         #==========main tab may===================
         main_tab = QVBoxLayout(first_tab)
         main_tab.setSpacing(6)
+        # Reconstruction backend: tomocupy, or tomograd through its
+        # TomoCuPy-compatible CLI (tomograd-tomocupy: same flags, same output
+        # files, so Try/Full/View work unchanged).
+        backend_ops = QHBoxLayout()
+        backend_ops.setSpacing(4)
+        backend_label = QLabel("Reconstruction backend:")
+        backend_label.setStyleSheet("QLabel { font-size: 10.5pt; }")
+        backend_ops.addWidget(backend_label)
+        self.recon_backend_box = QComboBox()
+        self.recon_backend_box.setStyleSheet("QComboBox { font-size: 10.5pt; }")
+        self.recon_backend_box.addItems(list(RECON_BACKENDS))
+        try:
+            self.recon_backend_box.setCurrentText(resolve_backend())
+        except ValueError:
+            pass
+        self.recon_backend_box.setToolTip(
+            "tomocupy: run tomocupy.\n"
+            "tomograd: run tomograd-tomocupy (tomograd's TomoCuPy-compatible CLI).\n"
+            "Default from $TOMOGUI_RECON_BACKEND.")
+        backend_ops.addWidget(self.recon_backend_box)
+        self.tomograd_exe_input = QLineEdit()
+        self.tomograd_exe_input.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.tomograd_exe_input.setPlaceholderText("tomograd-tomocupy path (auto)")
+        self.tomograd_exe_input.setToolTip(
+            "Path of tomograd-tomocupy (tomograd runs in its own conda env).\n"
+            "Empty: $TOMOGRAD_TOMOCUPY_EXE, then PATH, then ~/miniconda3/envs/tomograd/bin.")
+        backend_ops.addWidget(self.tomograd_exe_input, 1)
+        self.recon_backend_box.currentTextChanged.connect(
+            lambda b: self.tomograd_exe_input.setEnabled(b == "tomograd"))
+        self.tomograd_exe_input.setEnabled(self.recon_backend_box.currentText() == "tomograd")
+        main_tab.addLayout(backend_ops)
         #Row 1 - Try part single file operation.
         # Tightened spacing + narrower combos + no Expanding Try button so
         # the row doesn't push View/Clear off the right edge on a narrow
@@ -1609,6 +1641,13 @@ class TomoGUI(QWidget):
             out.append(a)
         return out
 
+    def _recon_exe(self):
+        """Executable for reconstruction commands, per the Reconstruction backend box."""
+        box = getattr(self, "recon_backend_box", None)
+        exe = getattr(self, "tomograd_exe_input", None)
+        return recon_exe(box.currentText() if box is not None else None,
+                         (exe.text().strip() or None) if exe is not None else None)
+
     @staticmethod
     def _cmd_exe(cmd):
         """Executable name of ``cmd``, skipping any "env VAR=…" prefix."""
@@ -1638,7 +1677,7 @@ class TomoGUI(QWidget):
         No-op for non-tomocupy commands (tomolog, tomolog-help) so the
         tomolog CLI isn't passed a flag it doesn't understand.
         """
-        if not cmd or not isinstance(cmd, list) or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not isinstance(cmd, list) or not is_recon_exe(self._cmd_exe(cmd)):
             return cmd
         folder = self._recon_folder() if hasattr(self, '_recon_folder') else ""
         if not folder:
@@ -1746,7 +1785,7 @@ class TomoGUI(QWidget):
     def _cmd_subcommand(self, cmd):
         """tomocupy subcommand (recon / recon_steps) of ``cmd``, or None."""
         for i, tok in enumerate(cmd[:-1]):
-            if os.path.basename(str(tok)) == "tomocupy":
+            if is_recon_exe(tok):
                 return str(cmd[i + 1])
         return None
 
@@ -3423,7 +3462,7 @@ class TomoGUI(QWidget):
             self.process = []
         self.process.append((p, name))
 
-        p.start("tomocupy", [str(recon_way), "-h"])
+        p.start(self._recon_exe(), [str(recon_way), "-h"])
 
     def update_cmap(self): #link to cmap dropdown
         self.current_cmap = self.cmap_box.currentText()
@@ -3892,6 +3931,8 @@ class TomoGUI(QWidget):
             "use_conf":        self.use_conf_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
+            "recon_backend":   self.recon_backend_box.currentText(),
+            "tomograd_exe":    self.tomograd_exe_input.text(),
         }
         for tab_key, widget_dict in [
             ("params",      self.param_widgets),
@@ -3922,6 +3963,10 @@ class TomoGUI(QWidget):
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
+            if params.get("recon_backend") in RECON_BACKENDS:
+                self.recon_backend_box.setCurrentText(params["recon_backend"])
+            if "tomograd_exe" in params:
+                self.tomograd_exe_input.setText(params.get("tomograd_exe") or "")
             for tab_key, widget_dict in [
                 ("params",      self.param_widgets),
                 ("bhard",       self.bhard_widgets),
@@ -4517,7 +4562,7 @@ class TomoGUI(QWidget):
         # in the Batch controls, set up like a batch job (conda env, GPU,
         # HDF5 setting, ssh -tt so Stop ends the remote process).
         machine = self._selected_machine()
-        if machine != "Local" and self._cmd_exe(cmd) == "tomocupy":
+        if machine != "Local" and is_recon_exe(self._cmd_exe(cmd)):
             self.log_output.append(
                 f'<span style="color:#1a8cff;">→ running on {machine}'
                 + (f', GPU {cuda_devices}' if cuda_devices is not None else '') + '</span>')
@@ -4679,7 +4724,7 @@ class TomoGUI(QWidget):
 
     def _try_cmd_from_gui(self, proj_file, cor):
         """Try command built from the GUI tabs; ``cor=None`` means auto."""
-        cmd = ["tomocupy", self.recon_way_box.currentText(),
+        cmd = [self._recon_exe(), self.recon_way_box.currentText(),
                "--reconstruction-type", "try", "--file-name", proj_file]
         if cor is None:
             cmd += ["--rotation-axis-auto", "auto"]
@@ -4730,7 +4775,7 @@ class TomoGUI(QWidget):
             with open(temp_try, "w") as f:
                 f.write(config_text)
             # Base command
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                 "--reconstruction-type", "try",
                 "--config", temp_try,
                 "--file-name", proj_file]
@@ -4844,7 +4889,7 @@ class TomoGUI(QWidget):
             temp_try = os.path.join(self.data_path.text(), "temp_try.conf")
             with open(temp_try, "w") as f:
                 f.write(config_text)
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                   "--reconstruction-type", "try",
                   "--config", temp_try,
                   "--file-name", proj_file,
@@ -4852,7 +4897,7 @@ class TomoGUI(QWidget):
             if seed:
                 cmd += ["--rotation-axis", seed]
         else:
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                   "--reconstruction-type", "try",
                   "--file-name", proj_file,
                   "--rotation-axis-auto", "auto"]
@@ -5328,13 +5373,13 @@ class TomoGUI(QWidget):
                 temp_full = os.path.join(self.data_path.text(), "temp_full.conf")
                 with open(temp_full, "w") as f:
                     f.write(config_text)
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "full",
                       "--config", temp_full,
                       "--file-name", proj_file] + cor_args
             else:
                 self.log_output.append('You are using params from GUI')
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "full",
                       "--file-name", proj_file] + cor_args
                 cmd += self._gather_params_args()
@@ -8119,7 +8164,7 @@ class TomoGUI(QWidget):
         A --nsino already in the command (Reconstruction tab, CamRot) wins."""
         box = getattr(self, "auto_nsino_box", None)
         if (box is None or not box.isChecked() or not cmd
-                or self._cmd_exe(cmd) != "tomocupy"
+                or not is_recon_exe(self._cmd_exe(cmd))
                 or self._cmd_value(cmd, "--reconstruction-type") != "try"
                 or "--nsino" in cmd):
             return cmd
@@ -8156,7 +8201,7 @@ class TomoGUI(QWidget):
         remote machines need nothing extra installed. Rows set by hand win."""
         box = getattr(self, "auto_rows_box", None)
         if (box is None or not box.isChecked() or not cmd
-                or self._cmd_exe(cmd) != "tomocupy"
+                or not is_recon_exe(self._cmd_exe(cmd))
                 or self._cmd_value(cmd, "--reconstruction-type") != "full"
                 or "--start-row" in cmd or "--end-row" in cmd):
             return cmd
@@ -8203,11 +8248,11 @@ class TomoGUI(QWidget):
         --lamino-angle 0, so these settings silently do nothing unless the
         command uses recon_steps. Rate-limited so a batch doesn't repeat it
         for every file."""
-        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not is_recon_exe(self._cmd_exe(cmd)):
             return
         try:
             i = next(k for k, t in enumerate(cmd)
-                     if os.path.basename(str(t)) == "tomocupy")
+                     if is_recon_exe(t))
             sub = str(cmd[i + 1])
         except (StopIteration, IndexError):
             return
@@ -8248,7 +8293,7 @@ class TomoGUI(QWidget):
         Geometry field is ticked with an auto-filled value (the highlighted
         dataset's range), it is swapped for this dataset's own range; a value
         the user typed there is kept for every dataset."""
-        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not is_recon_exe(self._cmd_exe(cmd)):
             return cmd
         existing = self._cmd_value(cmd, "--blocked-views")
         if existing is not None:
@@ -8326,7 +8371,7 @@ class TomoGUI(QWidget):
         # Use tomocupy's built-in AI center finder so this is one subprocess
         # per nsino instead of "run try, then run inference on the TIFFs".
         base_cmd = [
-            "tomocupy", self.recon_way_box.currentText(),
+            self._recon_exe(), self.recon_way_box.currentText(),
             "--reconstruction-type", "try",
             "--file-name", proj_file,
             "--rotation-axis-auto", "auto",
@@ -9588,7 +9633,7 @@ class TomoGUI(QWidget):
                                         f"temp_infer_gpu{gpu_id}.conf")
                 with open(temp_conf, "w") as f:
                     f.write(config_text)
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "try",
                       "--config", temp_conf,
                       "--file-name", file_path,
@@ -9596,7 +9641,7 @@ class TomoGUI(QWidget):
                 if seed:
                     cmd += ["--rotation-axis", seed]
             else:
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "try",
                       "--file-name", file_path,
                       "--rotation-axis-auto", "auto"]
@@ -9727,7 +9772,7 @@ class TomoGUI(QWidget):
             #always build cmd deterministically
             if rec_method == "manual":
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--config", temp_conf,
                     "--file-name", file_path,
@@ -9736,7 +9781,7 @@ class TomoGUI(QWidget):
                 ]
             else:
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--config", temp_conf,
                     "--file-name", file_path,
@@ -9745,7 +9790,7 @@ class TomoGUI(QWidget):
         else:
             if rec_method == "manual":
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--file-name", file_path,
                     "--rotation-axis-auto", rec_method,
@@ -9753,7 +9798,7 @@ class TomoGUI(QWidget):
                 ]
             else:
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--file-name", file_path,
                     "--rotation-axis-auto", "auto"
@@ -10218,6 +10263,8 @@ class TomoGUI(QWidget):
             lines.append(f"tomocupy: not on PATH here; the GUI's batch machine is {machine} "
                          f"(ssh {cfg.get('username', '')}@{cfg.get('hostname', machine)}, "
                          f"conda env {cfg.get('conda_env', '?')})")
+        lines.append(f"reconstruction backend: {self.recon_backend_box.currentText()} "
+                     f"(executable {self._recon_exe()})")
 
         path = self.highlight_scan
         if path:

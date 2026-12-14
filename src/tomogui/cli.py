@@ -74,6 +74,8 @@ def _make_session(args, model_required: bool = False) -> H.Session:
         gpu=getattr(args, "gpu", None),
         extra_args=_parse_extras(getattr(args, "extra", None)),
         min_score=getattr(args, "min_score", 0.0),
+        backend=getattr(args, "backend", None),
+        tomograd_exe=getattr(args, "tomograd_exe", None),
     )
 
 
@@ -521,6 +523,12 @@ def _add_common_recon_args(p, with_data_folder: bool = True):
                         '"--dezinger 5 --nsino 0.5"')
     p.add_argument("--quiet", action="store_true",
                    help="Capture subprocess output instead of forwarding")
+    p.add_argument("--backend", choices=list(H.RECON_BACKENDS), default=None,
+                   help="Reconstruction backend (default: $TOMOGUI_RECON_BACKEND, "
+                        "else tomocupy). tomograd runs tomograd-tomocupy.")
+    p.add_argument("--tomograd-exe", default=None,
+                   help="Path of tomograd-tomocupy (default: "
+                        "$TOMOGRAD_TOMOCUPY_EXE, PATH, ~/miniconda3/envs/tomograd/bin)")
 
 
 def _add_ai_args(p):
