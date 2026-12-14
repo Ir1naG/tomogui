@@ -101,6 +101,13 @@ The log area shows:
    - error information
    - every TomoCuPy command line before it runs
 
+TomoCuPy's own output from every run (single Try / Full / AI Reco / CamRot
+and batch jobs, local or remote) appears in the log, prefixed with the file
+name: errors in red, warnings in orange, progress every 10 %. The settings
+list TomoCuPy prints at the start of each run is shortened to one line; tick
+**All output** (top right of the log) to see every line. The same output is
+also copied, unchanged, to the terminal tomogui was started from.
+
 The **Claude** tab next to the log is an assistant that can explain
 parameters, run test reconstructions and set values on the tabs.
 

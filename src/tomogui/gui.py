@@ -918,6 +918,13 @@ class TomoGUI(QWidget):
         self.log_tabs = QTabWidget()
         self.log_tabs.addTab(self.log_output, "Log")
         self.log_tabs.addTab(self.claude.view, "Claude")
+        self.log_all_box = QCheckBox("All output")
+        self.log_all_box.setToolTip(
+            "Show every line tomocupy prints, including its settings list and "
+            "the lines normally filtered out")
+        self.log_tabs.setCornerWidget(self.log_all_box, Qt.TopRightCorner)
+        # Long batches print a lot: keep the newest lines so the log stays fast.
+        self.log_output.document().setMaximumBlockCount(50000)
         self.log_tabs.setMinimumHeight(80)
         self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
@@ -4457,7 +4464,13 @@ class TomoGUI(QWidget):
         QApplication.processEvents()
 
         p = QProcess(self)
-        p.setProcessChannelMode(QProcess.ForwardedChannels)
+        # Output goes to the GUI log (and is copied to the terminal), so it
+        # is visible in VNC / browser sessions without a terminal too.
+        p.setProcessChannelMode(QProcess.SeparateChannels)
+        p.readyReadStandardOutput.connect(
+            lambda proc=p, fn=name: self._on_process_output(proc, fn, is_error=False))
+        p.readyReadStandardError.connect(
+            lambda proc=p, fn=name: self._on_process_output(proc, fn, is_error=True))
 
         #define env with CUDA_VISIBLE_DEVICES
         env = QProcessEnvironment.systemEnvironment()
@@ -4480,7 +4493,7 @@ class TomoGUI(QWidget):
             except Exception:
                 pass
             if code != 0:
-                self.log_output.append(f'<span style="color:red;">[{name}] failed, check terminal</span>')
+                self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
             if loop is not None:
                 loop.quit()
@@ -7755,6 +7768,13 @@ class TomoGUI(QWidget):
         sel = [e for e in st["entries"] if e.get("include") and not e["noop"]]
         if not sel:
             return
+        # Checked again here: a reconstruction may have been started while
+        # the review was open, and cropping would rewrite a file being written.
+        if self.batch_running or self._running_full_file:
+            QMessageBox.warning(self, "Auto Crop",
+                                "A reconstruction is running. Wait for it to finish, "
+                                "then press Crop again.")
+            return
         gb = sum(e["freed"] for e in sel) / 1e9
         r = QMessageBox.question(
             self, "Crop reconstructions",
@@ -7831,6 +7851,16 @@ class TomoGUI(QWidget):
                 return cmd[i + 1]
         return None
 
+    def _uses_config(self, cmd):
+        """True when the command reads a tomocupy --config file: rows / nsino
+        set there must not be overridden by the automatic ones."""
+        if "--config" not in cmd:
+            return False
+        self.log_output.append(
+            '<span style="color:#888;">Auto nsino / Auto rows: config file in use; '
+            'keeping its values</span>')
+        return True
+
     def _inject_auto_nsino(self, cmd):
         """With *Auto nsino* ticked, give a try reconstruction the --nsino of
         the row with the most sample (from the 0 and 90 degree projections).
@@ -7840,6 +7870,8 @@ class TomoGUI(QWidget):
                 or self._cmd_exe(cmd) != "tomocupy"
                 or self._cmd_value(cmd, "--reconstruction-type") != "try"
                 or "--nsino" in cmd):
+            return cmd
+        if self._uses_config(cmd):
             return cmd
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
@@ -7876,9 +7908,23 @@ class TomoGUI(QWidget):
                 or self._cmd_value(cmd, "--reconstruction-type") != "full"
                 or "--start-row" in cmd or "--end-row" in cmd):
             return cmd
+        if self._uses_config(cmd):
+            return cmd
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
             return cmd
+        # The rows come from the 0-degree view; with laminography or a
+        # rotated projection the sample covers other rows at other angles.
+        for flag in ("--lamino-angle", "--rotate-proj-angle"):
+            try:
+                tilted = abs(float(self._cmd_value(cmd, flag) or 0)) > 1e-6
+            except ValueError:
+                tilted = True
+            if tilted:
+                self.log_output.append(
+                    f'<span style="color:#888;">Auto rows: {flag} set; '
+                    f'reconstructing all rows</span>')
+                return cmd
         try:
             binning = int(self._cmd_value(cmd, "--binning") or 0)
             rows = rows_from_projection(fn, full_binning=binning)
@@ -8377,6 +8423,17 @@ class TomoGUI(QWidget):
                     pass
         if not selected_files:
             QMessageBox.warning(self, "Warning", "No files selected.")
+            return
+
+        # Each phase waits for its own queue to finish before reading the
+        # results. With a queue already running the jobs would only be
+        # appended to it, the phases would read results that do not exist
+        # yet, and Phase B would already have removed the previous AI CORs.
+        if self.batch_running:
+            QMessageBox.warning(
+                self, "Batch running",
+                "A batch is already running. Wait for it to finish or Stop it "
+                "before starting Batch AI Reco.")
             return
 
         if not self._ai_model_paths_ok():
@@ -9526,61 +9583,100 @@ class TomoGUI(QWidget):
     # - "queue size NNN | |...| X.X%" are the per-chunk progress bars.
     # - "Saving log at …" / "Clearing the output folder" / rm-cannot-remove
     #   are startup noise.
+    _ANSI_RE = __import__("re").compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    _TS_RE = __import__("re").compile(
+        r"^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})(?:,\d+)? - ")
+    _PROGRESS_RE = __import__("re").compile(
+        r"queue size\s*\d+\s*\|\s*(.*?)\s*\|.*\|\s*([\d.]+)%")
     _TOMOCUPY_NOISE_PATTERNS = (
-        __import__("re").compile(r"queue size\s*\d+\s*\|"),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- [a-z0-9][a-z0-9_-]*: "),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- Saving log at "),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- Clearing the output folder"),
         __import__("re").compile(r"^\s*rm: cannot remove "),
         __import__("re").compile(r"^\s*Downsample factor is \d+\. No resizing applied"),
         __import__("re").compile(r"^\s*Requantizing using \d+ bits"),
     )
 
     def _on_process_output(self, process, filename, is_error=False):
-        """Handle stdout/stderr from batch reconstruction processes.
+        """Show a reconstruction's stdout / stderr in the GUI log, and copy
+        it unchanged to the terminal tomogui was started from.
 
-        Mirrors the child process's output to BOTH the GUI log panel and
-        the parent terminal (sys.stdout / sys.stderr). Users running tomogui
-        from a shell expect to see tomocupy progress in that shell, not just
-        in the GUI's log widget. The GUI log drops obvious noise (args
-        dumps, progress bars, …) because [cmd/<file>] already shows the
-        full invocation and the queue window shows live status.
-        """
+        tomocupy colours its log lines (and logs to stderr), draws a progress
+        bar with carriage returns and starts with a ~100-line settings list.
+        In the log: colour codes are removed and the line is coloured by its
+        level, the time stamp is shortened, progress is shown every 10 %, and
+        the settings list is one line unless *All output* is ticked."""
         import sys
+        import html
         if is_error:
             data = bytes(process.readAllStandardError()).decode(errors="ignore")
-            color = "orange"
             sink = sys.stderr
         else:
             data = bytes(process.readAllStandardOutput()).decode(errors="ignore")
-            color = "gray"
             sink = sys.stdout
-
-        if not data.strip():
+        if not data:
             return
-
-        basename = os.path.basename(filename)
-        # Terminal gets everything (unchanged) — that's where power users
-        # debug. The GUI log gets a filtered subset.
         try:
-            sink.write(data if data.endswith("\n") else data + "\n")
+            sink.write(data)
             sink.flush()
         except (OSError, ValueError):
             pass
 
-        def _is_noise(line):
-            for pat in self._TOMOCUPY_NOISE_PATTERNS:
-                if pat.search(line):
-                    return True
-            return False
-
-        for line in data.strip().split('\n'):
-            s = line.strip()
-            if not s or _is_noise(s):
+        st = getattr(process, "_tg_out", None)
+        if st is None:
+            st = {"buf": {False: "", True: ""}, "dump": False, "dump_n": 0, "pct": {}}
+            try:
+                process._tg_out = st
+            except Exception:
+                pass
+        import re
+        text = (st["buf"][is_error] + data).replace("\r\n", "\n")
+        parts = re.split(r"[\r\n]", text)
+        st["buf"][is_error] = parts.pop()          # unfinished line
+        show_all = bool(getattr(self, "log_all_box", None) and self.log_all_box.isChecked())
+        base = html.escape(os.path.basename(filename))
+        out = []
+        for raw in parts:
+            if "\x1b[91m" in raw or "\x1b[41m" in raw:
+                color = "red"
+            elif "\x1b[33m" in raw:
+                color = "darkorange"
+            else:
+                color = "gray"
+            line = self._ANSI_RE.sub("", raw).rstrip()
+            if not line.strip():
                 continue
+            m = self._PROGRESS_RE.search(line)
+            if m:
+                label, pct = m.group(1) or "progress", float(m.group(2))
+                step = int(pct // 10)
+                if st["pct"].get(label) == step:
+                    continue
+                st["pct"][label] = step
+                out.append(("#1a8cff", f"{label} {pct:.0f} %"))
+                continue
+            line = self._TS_RE.sub(r"\1 ", line)
+            low = line.lower()
+            if "status start" in low and "tomocupy" in low:
+                st["dump"], st["dump_n"] = True, 0
+                if not show_all:
+                    continue
+            elif st["dump"]:
+                if "status end" in low and "tomocupy" in low:
+                    st["dump"] = False
+                    if not show_all:
+                        out.append(("#888", f"(tomocupy settings: {st['dump_n']} lines, "
+                                            f"shown with All output)"))
+                        continue
+                else:
+                    st["dump_n"] += 1
+                    if not show_all:
+                        continue
+            elif not show_all and any(pt.search(line) for pt in self._TOMOCUPY_NOISE_PATTERNS):
+                continue
+            if color == "gray" and re.search(r"Traceback|Error|error:|Killed|No such file", line):
+                color = "red"
+            out.append((color, line))
+        for color, line in out:
             self.log_output.append(
-                f'<span style="color:{color};">[{basename}] {s}</span>'
-            )
+                f'<span style="color:{color};">[{base}] {html.escape(line)}</span>')
 
     def _set_cor_cell(self, file_info, cor_val):
         """Robustly update a batch-table row's COR cell. Returns True iff

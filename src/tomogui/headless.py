@@ -503,6 +503,8 @@ def crop_box_from_sample(sample: dict, threshold: float = 0.45,
     means = (ndi.mean(det, lab, np.arange(1, n + 1)) - bg) / (dense - bg)
     keep = [k for k in np.flatnonzero(sizes >= max(8, min_rel * sizes.max()))
             if k == biggest or means[k] >= min_density]
+    if not keep:          # only specks: nothing worth cropping to
+        return out
     lo = np.min([[objs[k][a].start for a in range(3)] for k in keep], axis=0)
     hi = np.max([[objs[k][a].stop for a in range(3)] for k in keep], axis=0)
     scale = (sample["stride"], sample["det_block"], sample["det_block"])
@@ -615,18 +617,37 @@ def _apply_crop_tiff(path, info, box, new_shape, progress):
     off = np.asarray(prev.get(CROP_OFFSET_ATTR, (0, 0, 0))) + np.array([z0, y0, x0])
     orig = prev.get(CROP_ORIG_SHAPE_ATTR, list(info["shape"]))
     total = z1 - z0
-    for i, fn in enumerate(files[z0:z1]):
-        img = tifffile.imread(fn)[y0:y1, x0:x1]
-        tmp = fn + ".cropping"
-        tifffile.imwrite(tmp, img)
-        os.replace(tmp, fn)
-        if progress:
-            progress(i + 1, total)
+    keep = files[z0:z1]
+    # Write every cropped slice to a temporary file first: if anything fails
+    # (disk full, unreadable slice) the temporaries are removed and the
+    # volume is left exactly as it was.
+    tmps = []
+    try:
+        for i, fn in enumerate(keep):
+            img = tifffile.imread(fn)[y0:y1, x0:x1]
+            tmp = fn + ".cropping"
+            tmps.append(tmp)
+            tifffile.imwrite(tmp, img)
+            if progress:
+                progress(i + 1, total)
+        tmp_cj = cj + ".cropping"
+        tmps.append(tmp_cj)
+        with open(tmp_cj, "w") as f:
+            json.dump({CROP_OFFSET_ATTR: [int(v) for v in off],
+                       CROP_ORIG_SHAPE_ATTR: [int(v) for v in orig]}, f)
+    except BaseException:
+        for t in tmps:
+            try:
+                os.remove(t)
+            except OSError:
+                pass
+        raise
+    # Only renames and deletes from here on; the offset is recorded first.
+    os.replace(tmp_cj, cj)
+    for fn in keep:
+        os.replace(fn + ".cropping", fn)
     for fn in files[:z0] + files[z1:]:
         os.remove(fn)
-    with open(cj, "w") as f:
-        json.dump({CROP_OFFSET_ATTR: [int(v) for v in off],
-                   CROP_ORIG_SHAPE_ATTR: [int(v) for v in orig]}, f)
     return new_shape
 
 

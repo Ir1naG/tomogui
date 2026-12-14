@@ -198,3 +198,4 @@ Thumbs.db
 # AI model weights (~1 GB each) stay out of git
 src/tomogui/AImodels/*.pt
 src/tomogui/AImodels/*.pth
+.loglogin
