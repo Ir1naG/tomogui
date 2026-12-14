@@ -6,7 +6,7 @@ Provides bright and dark theme stylesheets for PyQt5 widgets
 BRIGHT_THEME = """
 QWidget {
     background-color: #f5f5f5;
-    color: #212121;
+    color: #000000;
     font-family: Arial, sans-serif;
 }
 
@@ -19,7 +19,7 @@ QPushButton {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 5px 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QPushButton:hover {
@@ -41,7 +41,7 @@ QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 3px;
-    color: #212121;
+    color: #000000;
 }
 
 QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
@@ -53,7 +53,7 @@ QComboBox {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 3px;
-    color: #212121;
+    color: #000000;
 }
 
 QComboBox:hover {
@@ -67,11 +67,11 @@ QComboBox::drop-down {
 QComboBox QAbstractItemView {
     background-color: #ffffff;
     selection-background-color: #e0e0e0;
-    selection-color: #212121;
+    selection-color: #000000;
 }
 
 QLabel {
-    color: #212121;
+    color: #000000;
     background-color: transparent;
 }
 
@@ -80,14 +80,14 @@ QGroupBox {
     border-radius: 5px;
     margin-top: 10px;
     padding-top: 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
     padding: 0 5px;
-    color: #212121;
+    color: #000000;
 }
 
 QTabWidget::pane {
@@ -99,7 +99,7 @@ QTabBar::tab {
     background-color: #e0e0e0;
     border: 1px solid #bdbdbd;
     padding: 5px 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QTabBar::tab:selected {
@@ -142,7 +142,7 @@ QSlider::handle:horizontal:hover {
 }
 
 QCheckBox {
-    color: #212121;
+    color: #000000;
 }
 
 QCheckBox::indicator {

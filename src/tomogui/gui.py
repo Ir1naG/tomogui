@@ -1266,7 +1266,7 @@ class TomoGUI(QWidget):
         self.scalebar_length_label = QLabel("—")
         self.scalebar_length_label.setMinimumWidth(55)
         self.scalebar_length_label.setStyleSheet(
-            "font-size: 11pt; color: #888;"
+            "font-size: 11pt;"
         )
         self.scalebar_length_label.setToolTip("Current scale-bar length")
         toolbar_row.addWidget(self.scalebar_length_label)
@@ -1322,7 +1322,7 @@ class TomoGUI(QWidget):
 
         self.filename_label = QLabel("")
         self.filename_label.setStyleSheet(
-            "font-size: 9pt; color: #aaa; padding: 0px;"
+            "font-size: 9pt; padding: 0px;"
         )
         self.filename_label.setFixedHeight(14)
         self.filename_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -3600,7 +3600,7 @@ class TomoGUI(QWidget):
         queue_was_running = self.batch_running
         if queue_was_running:
             self.log_output.append(
-                f'<span style="color:gray;">🔁 Refreshing table while queue is running '
+                f'<span>🔁 Refreshing table while queue is running '
                 f'({len(self.batch_running_jobs)} active, {len(self.batch_job_queue)} queued) '
                 f'— jobs continue; their table rows will be re-linked by filename.</span>'
             )
@@ -4069,7 +4069,7 @@ class TomoGUI(QWidget):
         # One summary log line so it's visible if something went wrong
         try:
             self.log_output.append(
-              f'<span style="color:#888;">series tint applied — '
+              f'<span>series tint applied — '
                 f'{n_series} series across {n_rows} rows</span>'
             )
         except Exception:
@@ -4226,7 +4226,7 @@ class TomoGUI(QWidget):
 
         if n_skipped:
             self.log_output.append(
-              f'<span style="color:#888;">auto-skipped {n_skipped} file(s) with '
+              f'<span>auto-skipped {n_skipped} file(s) with '
                 f'size &lt; {pct:g}% of their series median.</span>'
             )
 
@@ -5193,7 +5193,7 @@ class TomoGUI(QWidget):
                 vmax = avmax
             if avmin is not None and avmax is not None:
                 self.log_output.append(
-                  f'<span style="color:#888;"> auto contrast '
+                  f'<span> auto contrast '
                     f'{os.path.basename(filepath)}: min={vmin}, max={vmax}</span>'
                 )
             else:
@@ -5375,7 +5375,7 @@ class TomoGUI(QWidget):
             file_info['checkbox'].setChecked(True)
             msg = '<span style="color:green;">Select all files in table</span>'
         if skipped_small:
-          msg += (f' <span style="color:#888;">'
+          msg += (f' <span>'
                     f'({skipped_small} small-file row(s) kept unchecked)</span>')
         self.log_output.append(msg)
 
@@ -5449,7 +5449,7 @@ class TomoGUI(QWidget):
         # stopping the job (killing ssh) also ends tomocupy on the remote host.
         ssh_cmd = ["ssh", "-tt", ssh_target, full_cmd]
 
-        self.log_output.append(f'<span style="color:gray;">SSH: {ssh_target} (env: {conda_env})</span>')
+        self.log_output.append(f'<span>SSH: {ssh_target} (env: {conda_env})</span>')
 
         return ssh_cmd
 
@@ -5840,7 +5840,7 @@ class TomoGUI(QWidget):
         self._blank_viewer()
         if was_holding:
             self.log_output.append(
-                '<span style="color:#888;">Cleared viewer before '
+                '<span>Cleared viewer before '
                 'Full recon.</span>'
             )
 
@@ -6640,7 +6640,7 @@ class TomoGUI(QWidget):
         auto_contrast = (vmin == "" and vmax == "")
         if auto_contrast:
             self.log_output.append(
-              '<span style="color:#888;">min/max blank — per-file 5–95% '
+              '<span>min/max blank — per-file 5–95% '
                 'percentile contrast will be computed from each reconstruction.</span>'
             )
         for input_fn in flist:
@@ -6661,7 +6661,7 @@ class TomoGUI(QWidget):
                 if avmin is not None and avmax is not None:
                     cmd.extend(["--min", avmin, "--max", avmax])
                     self.log_output.append(
-                      f'<span style="color:#888;"> auto contrast {os.path.basename(input_fn)}: '
+                      f'<span> auto contrast {os.path.basename(input_fn)}: '
                         f'min={avmin}, max={avmax}</span>'
                     )
                 else:
@@ -6809,7 +6809,7 @@ class TomoGUI(QWidget):
             )
             if n_skipped_small:
                 self.log_output.append(
-                  f'<span style="color:#888;"> ({n_skipped_small} small-file '
+                  f'<span> ({n_skipped_small} small-file '
                     f'row(s) kept unchecked)</span>'
                 )
 
@@ -7543,7 +7543,7 @@ class TomoGUI(QWidget):
           f'--blocked-views {value}</span>')
         if result["span"] > np.pi * 1.05:
             self.log_output.append(
-              '<span style="color:#888;">  note: tomocupy applies blocked ranges '
+              '<span>  note: tomocupy applies blocked ranges '
               'modulo 180°, so the opposite views (θ+180°) are excluded too.</span>')
 
     def _on_blocked_views_finished(self):
@@ -7582,7 +7582,7 @@ class TomoGUI(QWidget):
                 why = ("zarr is not supported" if info['kind'] == 'zarr'
                        else "no full reconstruction")
                 self.log_output.append(
-                    f'<span style="color:#888;">Auto Crop: skipping '
+                    f'<span>Auto Crop: skipping '
                     f'{os.path.basename(proj)} ({why}).</span>')
         if not jobs:
             return
@@ -7619,13 +7619,13 @@ class TomoGUI(QWidget):
         else:
             why = "zarr is not supported" if info['kind'] == 'zarr' else "no full reconstruction found"
             self.log_output.append(
-                f'<span style="color:#888;">Auto crop: {os.path.basename(proj)}: {why}</span>')
+                f'<span>Auto crop: {os.path.basename(proj)}: {why}</span>')
             return
         if self._crop_review is not None and any(
                 os.path.normpath(e["recon"]) == os.path.normpath(recon)
                 for e in self._crop_review["entries"]):
             self.log_output.append(
-                f'<span style="color:#888;">Auto crop: {os.path.basename(recon)} is in the '
+                f'<span>Auto crop: {os.path.basename(recon)} is in the '
                 f'crop review; crop it there</span>')
             return
         self._release_full_h5_for_write(proj)   # the viewer must not hold the file
@@ -7646,7 +7646,7 @@ class TomoGUI(QWidget):
         w.cropped.connect(self._on_cropped)
         w.failed.connect(self._on_crop_failed)
         w.skipped.connect(lambda p, r, why: self.log_output.append(
-            f'<span style="color:#888;">Auto crop: {os.path.basename(r)}: {why}; left as it is</span>'))
+            f'<span>Auto crop: {os.path.basename(r)}: {why}; left as it is</span>'))
         w.finished.connect(self._auto_crop_start)   # next files that finished meanwhile
         self._auto_crop_worker = w
         w.start()
@@ -7667,7 +7667,7 @@ class TomoGUI(QWidget):
         if not busy():
             return
         self.log_output.append(
-            '<span style="color:#888;">Waiting for the automatic crops to finish…</span>')
+            '<span>Waiting for the automatic crops to finish…</span>')
         while busy():
             QApplication.processEvents()
             time.sleep(0.1)
@@ -7718,7 +7718,7 @@ class TomoGUI(QWidget):
         if self._register_last.get(key) != pct:
             self._register_last[key] = pct
             self.log_output.append(
-                f'<span style="color:#888;">Register: {os.path.basename(proj)} '
+                f'<span>Register: {os.path.basename(proj)} '
                 f'{"measuring" if stage == "measure" else "writing"} {pct} %</span>')
 
     def _on_register_done(self, proj, r):
@@ -7735,7 +7735,7 @@ class TomoGUI(QWidget):
                 f'{os.path.basename(r["out_file"])}</span>')
         else:
             self.log_output.append(
-                f'<span style="color:#888;">Register: {name}: {motion}; no motion to '
+                f'<span>Register: {name}: {motion}; no motion to '
                 f'correct, nothing written.</span>')
 
     def _on_register_finished(self):
@@ -8023,7 +8023,7 @@ class TomoGUI(QWidget):
         if self._crop_progress_shown.get(recon) != pct and pct < 100:
             self._crop_progress_shown[recon] = pct
             self.log_output.append(
-                f'<span style="color:#888;">Auto Crop: {os.path.basename(recon)} {pct} %</span>')
+                f'<span>Auto Crop: {os.path.basename(recon)} {pct} %</span>')
 
     def _on_cropped(self, proj, recon, shape):
         self.log_output.append(
@@ -8076,7 +8076,7 @@ class TomoGUI(QWidget):
         if "--config" not in cmd:
             return False
         self.log_output.append(
-            '<span style="color:#888;">Auto nsino / Auto rows: config file in use; '
+            '<span>Auto nsino / Auto rows: config file in use; '
             'keeping its values</span>')
         return True
 
@@ -8108,7 +8108,7 @@ class TomoGUI(QWidget):
             return cmd
         if ns is None:
             self.log_output.append(
-                f'<span style="color:#888;">Auto nsino: no isolated sample in '
+                f'<span>Auto nsino: no isolated sample in '
                 f'{os.path.basename(fn)}; keeping the default</span>')
             return cmd
         self.log_output.append(
@@ -8141,7 +8141,7 @@ class TomoGUI(QWidget):
                 tilted = True
             if tilted:
                 self.log_output.append(
-                    f'<span style="color:#888;">Auto rows: {flag} set; '
+                    f'<span>Auto rows: {flag} set; '
                     f'reconstructing all rows</span>')
                 return cmd
         try:
@@ -8154,7 +8154,7 @@ class TomoGUI(QWidget):
             return cmd
         if rows is None:
             self.log_output.append(
-                f'<span style="color:#888;">Auto rows: {os.path.basename(fn)}: sample '
+                f'<span>Auto rows: {os.path.basename(fn)}: sample '
                 f'fills the height; all rows</span>')
             return cmd
         self.log_output.append(
@@ -8609,12 +8609,12 @@ class TomoGUI(QWidget):
         )
         for fi, old, newv, series, reason in changes:
             self.log_output.append(
-                f'  <b>{fi["filename"]}</b> <span style="color:#888;">[{series}]</span>'
+                f'  <b>{fi["filename"]}</b> <span>[{series}]</span>'
               f' : {old or "(empty)"} → {newv:.2f}   [{reason}]'
             )
         for fi, series, reason in skipped:
             self.log_output.append(
-              f'<span style="color:#888;"> <b>{fi["filename"]}</b> [{series}] '
+              f'<span> <b>{fi["filename"]}</b> [{series}] '
                 f'skipped — {reason}</span>'
             )
 
@@ -8632,7 +8632,7 @@ class TomoGUI(QWidget):
         if dropped_small:
             selected_files = [f for f in selected_files if not f.get('skipped_small')]
             self.log_output.append(
-              f'<span style="color:#888;">ignoring {len(dropped_small)} '
+              f'<span>ignoring {len(dropped_small)} '
                 f'small-file row(s) flagged as aborted scans.</span>'
             )
             for fi in dropped_small:
@@ -8726,7 +8726,7 @@ class TomoGUI(QWidget):
         # / series donor will be seeded with image_width / 2 further down.
         if missing_seed:
             self.log_output.append(
-              f'<span style="color:#888;">{len(missing_seed)} file(s) have '
+              f'<span>{len(missing_seed)} file(s) have '
                 f'no COR anywhere; they will be seeded with mid-width at '
                 f'dispatch time.</span>'
             )
@@ -8812,7 +8812,7 @@ class TomoGUI(QWidget):
             parts = ", ".join(f"{n} file(s) at {v:.1f}"
                               for v, n in sorted(by_val.items()))
             self.log_output.append(
-                f'<span style="color:#888;">AI seed fallback (mid-width): '
+                f'<span>AI seed fallback (mid-width): '
                 f'{parts}</span>'
             )
 
@@ -8835,12 +8835,12 @@ class TomoGUI(QWidget):
                                             num_gpus=num_gpus, machine=machine)
             elif skip_try_for_ai:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase A (Try) skipped — '
+                  '<span>── Phase A (Try) skipped — '
                     'Phase B (AI COR) will run try + inference in one call.</span>'
                 )
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase A (Try) skipped — '
+                  '<span>── Phase A (Try) skipped — '
                     'using existing try_center TIFFs.</span>'
                 )
 
@@ -8944,7 +8944,7 @@ class TomoGUI(QWidget):
                     txt = f"{ai_cor:.2f}"
                     if score is not None:
                         self.log_output.append(
-                            f'<span style="color:#888;"> {basename}: AI score {score:.2f}</span>')
+                            f'<span> {basename}: AI score {score:.2f}</span>')
 
                     # Find the row by scanning column 1 directly. This is the
                     # authoritative lookup — ignores fi['row'] entirely.
@@ -8984,7 +8984,7 @@ class TomoGUI(QWidget):
                     inferred += 1
                     if old_txt == txt:
                         self.log_output.append(
-                          f'<span style="color:#888;"> {basename}: '
+                          f'<span> {basename}: '
                             f'{txt} (unchanged)</span>'
                         )
                     else:
@@ -9008,7 +9008,7 @@ class TomoGUI(QWidget):
                 )
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase B (Infer) skipped — '
+                  '<span>── Phase B (Infer) skipped — '
                     'Full will use CORs already in the table.</span>'
                 )
 
@@ -9028,7 +9028,7 @@ class TomoGUI(QWidget):
                                             num_gpus=num_gpus, machine=machine)
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase C (Full) skipped.</span>'
+                  '<span>── Phase C (Full) skipped.</span>'
                 )
 
             # ── Phase D (optional): upload reconstructions to TomoLog ──
@@ -9179,7 +9179,7 @@ class TomoGUI(QWidget):
             f'batch_running={self.batch_running}</span>'
         )
         self.log_output.append(
-          '<span style="color:#888;">⚙️ Using current GUI tab settings for every file in this batch.</span>'
+          '<span>⚙️ Using current GUI tab settings for every file in this batch.</span>'
         )
 
         # A running queue owns one machine's GPU slots: jobs for another
@@ -9248,7 +9248,7 @@ class TomoGUI(QWidget):
                       len(self.batch_available_gpus))
             if counts != _last_counts:
                 self.log_output.append(
-                    f'<span style="color:gray;">🔄 Queue: '
+                    f'<span>🔄 Queue: '
                     f'{counts[0]} queued, {counts[1]} running, '
                     f'{counts[2]} GPUs free</span>')
                 _last_counts = counts
@@ -9372,7 +9372,7 @@ class TomoGUI(QWidget):
                             self.log_output.append(f'<span style="color:red;">GPU {gpu_id} failed {job_recon_type}: {file_info["filename"]}</span>')
                     except RuntimeError:
                         self.log_output.append(
-                          f'<span style="color:gray;">GPU {gpu_id} finished: {file_info["filename"]} (widget deleted)</span>'
+                          f'<span>GPU {gpu_id} finished: {file_info["filename"]} (widget deleted)</span>'
                         )
 
                     completed_gpus.append(gpu_id)
@@ -9862,7 +9862,7 @@ class TomoGUI(QWidget):
             elif "\x1b[33m" in raw:
                 color = "darkorange"
             else:
-                color = "gray"
+                color = None                     # theme text colour
             line = self._ANSI_RE.sub("", raw).rstrip()
             if not line.strip():
                 continue
@@ -9885,7 +9885,7 @@ class TomoGUI(QWidget):
                 if "status end" in low and "tomocupy" in low:
                     st["dump"] = False
                     if not show_all:
-                        out.append(("#888", f"(tomocupy settings: {st['dump_n']} lines, "
+                        out.append((None, f"(tomocupy settings: {st['dump_n']} lines, "
                                             f"shown with All output)"))
                         continue
                 else:
@@ -9894,12 +9894,12 @@ class TomoGUI(QWidget):
                         continue
             elif not show_all and any(pt.search(line) for pt in self._TOMOCUPY_NOISE_PATTERNS):
                 continue
-            if color == "gray" and re.search(r"Traceback|Error|error:|Killed|No such file", line):
+            if color is None and re.search(r"Traceback|Error|error:|Killed|No such file", line):
                 color = "red"
             out.append((color, line))
         for color, line in out:
-            self.log_output.append(
-                f'<span style="color:{color};">[{base}] {html.escape(line)}</span>')
+            style = f' style="color:{color};"' if color else ""
+            self.log_output.append(f'<span{style}>[{base}] {html.escape(line)}</span>')
 
     def _set_cor_cell(self, file_info, cor_val):
         """Robustly update a batch-table row's COR cell. Returns True iff
@@ -9970,7 +9970,7 @@ class TomoGUI(QWidget):
             unchanged = False
         if unchanged:
             self.log_output.append(
-              f'<span style="color:#888;"> COR {base}: AI returned '
+              f'<span> COR {base}: AI returned '
                 f'the same value ({txt}) as was already in the cell '
                 f'[{widgets_written}/{widgets_seen} widget(s) updated]</span>'
             )
