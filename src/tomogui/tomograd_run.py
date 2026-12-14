@@ -161,7 +161,7 @@ def main(argv=None) -> int:
     if "TOMOGRAD_LOG_COLOR" not in os.environ and not os.environ.get("NO_COLOR"):
         os.environ["TOMOGRAD_LOG_COLOR"] = "1"
     if unknown:
-        flags = sorted({u for u in unknown if u.startswith("--")})
+        flags = sorted({u for u in unknown if u.startswith("--") and u != "--tomograd-config-error"})
         if flags:
             _log("ignored (TomoCuPy flags without meaning in tomograd mode; set the tomograd tabs instead): "
                  + " ".join(flags), "WARNING")

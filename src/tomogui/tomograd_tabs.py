@@ -156,19 +156,35 @@ class FieldWidget:
         txt = w.text().strip()
         if txt == "":
             return UNSET
+        if s.unit and s.kind in ("float", "int", "text"):      # tolerate a typed unit: "3500 mm", "0.65um"
+            for u in {str(s.unit), "um" if s.unit == "µm" else str(s.unit)}:
+                if txt.lower().endswith(u.lower()) and len(txt) > len(u):
+                    txt = txt[: -len(u)].strip()
+                    break
         if s.kind == "float":
             return _scaled(float(txt), s.scale) if txt.lower() not in ("null", "none") else None
         if s.kind == "int":
             return int(float(txt)) if txt.lower() not in ("null", "none") else None
         if s.kind == "str":
             return None if txt.lower() == "null" else txt
-        return _scaled(yaml.safe_load(txt), s.scale)
+        v = yaml.safe_load(txt)
+        if s.scale != 1.0 and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                   or isinstance(v, list) and all(isinstance(x, (int, float)) for x in v)):
+            raise ValueError(f"expected a number or a list of numbers in {s.unit}")
+        return _scaled(v, s.scale)
 
     def value_or_error(self):
         try:
-            return self.get(), None
+            v = self.get()
         except (ValueError, yaml.YAMLError) as e:
-            return UNSET, f"{self.spec.key}: cannot parse {self.widget.text()!r} ({e})"
+            msg = f"{self.spec.key}: cannot parse {self.widget.text()!r}"
+            self.set_issue(msg + (f" [{self.spec.unit}]" if self.spec.unit else ""))   # red frame on the field
+            self._parse_bad = True
+            return UNSET, f"{msg} ({e})"
+        if getattr(self, "_parse_bad", False):
+            self._parse_bad = False
+            self.set_issue(None)
+        return v, None
 
     def is_default(self, v: Any) -> bool:
         return v is UNSET or v == self.spec.default

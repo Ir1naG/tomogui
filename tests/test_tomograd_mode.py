@@ -319,3 +319,17 @@ def test_phase_units_shown_in_mm_and_um(app):
     assert abs(dist.get() - 3.5) < 1e-12 and abs(pix.get() - 0.65e-6) < 1e-18
     dist.set(0.2)
     assert dist.widget.text() in ("200", "200.0")
+
+
+def test_unparsable_field_is_framed_and_units_tolerated(app):
+    from tomogui import tomograd_backend as TB
+    from tomogui.tomograd_tabs import FieldWidget
+    ps = {p["name"]: p for p in TB.describe("phase_retrieval", "paganin")["params"]}
+    dist = FieldWidget(TB.field_from_param(ps["distance"]))
+    dist.widget.setText("3500 mm")
+    assert abs(dist.get() - 3.5) < 1e-12
+    dist.widget.setText("3,5")
+    v, err = dist.value_or_error()
+    assert err and "distance" in err and "border" in dist.widget.styleSheet()
+    dist.widget.setText("3500")
+    assert dist.value_or_error()[1] is None and "border" not in dist.widget.styleSheet()

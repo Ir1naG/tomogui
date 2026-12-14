@@ -1045,7 +1045,12 @@ class TomoGUI(QWidget):
         # Messages carry fixed colours; swap them for ones readable on the
         # current theme's background as each line is added.
         _raw_append = self.log_output.append
-        self.log_output.append = lambda text, _a=_raw_append: _a(self._log_colors(text))
+        def _append(text, _a=_raw_append):
+            try:
+                _a(self._log_colors(text))
+            except RuntimeError:      # widget already deleted (window closed while a job was still running)
+                pass
+        self.log_output.append = _append
         self.log_output.append("Start tomoGUI")
         self.claude = ClaudePanel(
             self._claude_context,
