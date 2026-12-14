@@ -160,6 +160,13 @@ the checked rows, after reviewing each box on the viewer planes. See
 ticked, every Batch Full (and Batch AI Phase C) result is cropped
 automatically as it finishes, without review.
 
+Register
+--------
+
+Corrects sample motion in the projections of the checked rows and writes
+``<name>_aligned.h5`` copies next to the raw files, which then appear in
+the table. See :ref:`register`.
+
 Auto-skip undersized files
 --------------------------
 

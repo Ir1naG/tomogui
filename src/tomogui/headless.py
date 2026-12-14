@@ -698,6 +698,277 @@ def plot_crop_preview(result: dict, sample: dict, fig):
 # kept object is grown up and down so faint edges are not cut.
 
 
+# ─── Projection registration (sample motion) ─────────────────────────────
+#
+# tomocupy cannot apply per-projection shifts, so registration writes a
+# corrected copy, <name>_aligned.h5: the projections flat/dark normalised and
+# shifted, stored as uint16 × ALIGN_SCALE with constant flats (ALIGN_SCALE)
+# and zero darks, so tomocupy's own normalisation gives the same values back.
+# Normalising before shifting keeps the detector's flat-field pattern where
+# it belongs (shifting raw counts against an unshifted flat makes rings).
+
+ALIGN_SCALE = 16384.0          # uint16 headroom for transmission up to 4
+ALIGN_SUFFIX = "_aligned"
+
+
+def _subpixel_peak(c: np.ndarray) -> float:
+    i = int(np.argmax(c))
+    if 0 < i < len(c) - 1:
+        y0, y1, y2 = c[i - 1], c[i], c[i + 1]
+        d = y0 - 2 * y1 + y2
+        if d != 0:
+            return i + 0.5 * (y0 - y2) / d
+    return float(i)
+
+
+def _xcorr_shift(prof: np.ndarray, ref: np.ndarray, max_shift: int) -> float:
+    """Shift s (pixels) with prof(z) ≈ ref(z - s): least-squares match over
+    the central window (``max_shift`` margin each side), so the overlap
+    does not change with the lag and there is no bias toward zero."""
+    n, m = len(ref), max_shift
+    win = np.zeros(n)
+    win[m:n - m] = 1.0
+    pw = prof * win
+    L = 2 * n
+    # cross[k] = sum_z pw[z] ref[z - k]
+    cross = np.fft.irfft(np.fft.rfft(pw, L) * np.conj(np.fft.rfft(ref, L)), L)
+    lags = np.arange(-m, m + 1)
+    cross = cross[lags % L]
+    # sum over the window of ref[z - k]^2
+    c2 = np.concatenate([[0.0], np.cumsum(ref ** 2)])
+    rsq = c2[n - m - lags] - c2[m - lags]
+    ssd = rsq - 2 * cross              # + sum(pw^2), constant in k
+    return _subpixel_peak(-ssd) - m
+
+
+def _flat_dark(f) -> tuple[np.ndarray, np.ndarray]:
+    flat = f["/exchange/data_white"][:].astype(np.float32).mean(axis=0)
+    if "/exchange/data_dark" in f and f["/exchange/data_dark"].shape[0] > 0:
+        dark = f["/exchange/data_dark"][:].astype(np.float32).mean(axis=0)
+    else:
+        dark = np.zeros_like(flat)
+    return flat, np.minimum(dark, flat - 1)
+
+
+def measure_projection_shifts(proj_file: str, block: int = 4, chunk: int = 16,
+                              max_shift_frac: float = 0.1, progress=None,
+                              stop=None) -> dict:
+    """Sample motion per projection, in detector pixels.
+
+    Vertical (``dz``): in parallel-beam geometry the attenuation summed over a
+    row does not depend on the angle while the sample stays in the field, so
+    each projection's row profile is cross-correlated with the median profile
+    (two passes, re-referenced on the aligned profiles).
+
+    Horizontal (``dx``): the sample's centre of mass follows
+    ``c + a cos θ + b sin θ``; a robust fit (outliers down-weighted) gives that
+    path and the residuals are the motion. ``c`` is kept, so the rotation
+    axis does not move. Works best for a sample inside the field of view;
+    material entering / leaving the field biases the centre of mass.
+
+    A positive shift means the content moved down / right; correcting it
+    shifts the projection by ``-dz, -dx``.
+    """
+    with h5py.File(proj_file, "r", locking=False) as f:
+        d = f["/exchange/data"]
+        nproj, nz, nx = d.shape
+        if "/exchange/data_white" not in f or f["/exchange/data_white"].shape[0] == 0:
+            raise ValueError("no flat fields in the file")
+        flat, dark = _flat_dark(f)
+        den = np.maximum(flat - dark, 1.0)
+        if "/exchange/theta" in f and f["/exchange/theta"].shape[0] == nproj:
+            theta = np.deg2rad(f["/exchange/theta"][:].astype(np.float64))
+        else:
+            theta = np.linspace(0, np.pi, nproj, endpoint=False)
+        nxb = nx // block
+        xs = (np.arange(nxb) + 0.5) * block - 0.5
+        prof = np.zeros((nproj, nz), np.float64)
+        mass = np.zeros(nproj)
+        com = np.zeros(nproj)
+        for i0 in range(0, nproj, chunk):
+            if stop is not None and stop():
+                raise InterruptedError("stopped")
+            raw = d[i0:i0 + chunk].astype(np.float32)
+            t = (raw - dark) / den
+            a = -np.log(np.clip(t, 1e-3, None))
+            ab = a[:, :, :nxb * block].reshape(len(a), nz, nxb, block).mean(axis=3)
+            w = np.clip(ab - np.median(ab, axis=2, keepdims=True), 0, None)
+            prof[i0:i0 + len(a)] = w.sum(axis=2) * block
+            colw = w.sum(axis=1)
+            m = colw.sum(axis=1)
+            mass[i0:i0 + len(a)] = m
+            com[i0:i0 + len(a)] = (colw * xs).sum(axis=1) / np.maximum(m, 1e-12)
+            if progress:
+                progress(min(nproj, i0 + chunk), nproj)
+
+    # Projections with abnormal total attenuation (blocked views, beam
+    # dropouts) are left out and get interpolated shifts.
+    med = np.median(mass)
+    ok = (mass > 0.5 * med) & (mass < 2.0 * med)
+    # In parallel beam the total attenuation is the same at every angle while
+    # the sample stays in the field; if it is not, material enters / leaves
+    # the view and neither the row profiles nor the centre of mass are valid.
+    mv = mass[ok] if ok.any() else mass
+    spread = float((np.percentile(mv, 95) - np.percentile(mv, 5)) / max(np.median(mv), 1e-12))
+
+    # vertical: two passes against the median aligned profile
+    max_shift = max(2, int(max_shift_frac * nz))
+    dz = np.zeros(nproj)
+    zs = np.arange(nz, dtype=np.float64)
+    for _ in range(2):
+        aligned = np.array([np.interp(zs + s, zs, p) for s, p in zip(dz, prof)])
+        ref = np.median(aligned[ok] if ok.any() else aligned, axis=0)
+        dz = np.array([_xcorr_shift(p, ref, max_shift) for p in prof])
+    at_limit = bool(np.any(np.abs(dz[ok]) >= max_shift - 1))
+    dz -= np.median(dz[ok]) if ok.any() else np.median(dz)
+
+    # horizontal: robust sinusoid fit of the centre of mass
+    A = np.stack([np.ones(nproj), np.cos(theta), np.sin(theta)], axis=1)
+    wts = ok.astype(float)
+    for _ in range(5):
+        coef, *_ = np.linalg.lstsq(A * wts[:, None], com * wts, rcond=None)
+        r = com - A @ coef
+        sig = 1.4826 * np.median(np.abs(r[ok])) + 1e-6
+        wts = ok / np.sqrt(1 + (r / (3 * sig)) ** 2)        # Cauchy-like
+    dx = com - A @ coef
+    if ok.any() and not ok.all():          # interpolate over excluded views
+        idx = np.arange(nproj)
+        dx = np.interp(idx, idx[ok], dx[ok])
+        dz = np.interp(idx, idx[ok], dz[ok])
+    reasons = []
+    if spread > 0.15:
+        reasons.append(f"total attenuation varies {spread * 100:.0f} % over the angles "
+                       f"(sample not fully in the field of view)")
+    if at_limit:
+        reasons.append(f"vertical shift reaches the search limit ({max_shift} px)")
+    return {"dx": dx, "dz": dz, "reliable": not reasons, "reasons": reasons,
+            "mass_spread": spread, "theta": np.rad2deg(theta), "com": com,
+            "fit": coef.tolist(), "shape": (int(nproj), int(nz), int(nx)),
+            "rms_dx": float(np.sqrt(np.mean(dx[ok] ** 2))) if ok.any() else 0.0,
+            "rms_dz": float(np.sqrt(np.mean(dz ** 2))),
+            "max_dx": float(np.abs(dx).max()), "max_dz": float(np.abs(dz).max()),
+            "valid": ok}
+
+
+def _shift_image(img: np.ndarray, dz: float, dx: float) -> np.ndarray:
+    """``out[z, x] = img[z + dz, x + dx]``, bilinear, edges replicated."""
+    nz, nx = img.shape
+
+    def axis_take(a, n, d, ax):
+        pos = np.arange(n) + d
+        i0 = np.floor(pos).astype(np.int64)
+        f = (pos - i0).astype(np.float32)
+        i1 = np.clip(i0 + 1, 0, n - 1)
+        i0 = np.clip(i0, 0, n - 1)
+        if ax == 1:
+            return a[:, i0] * (1 - f) + a[:, i1] * f
+        return a[i0] * (1 - f)[:, None] + a[i1] * f[:, None]
+
+    out = img
+    if dx:
+        out = axis_take(out, nx, dx, 1)
+    if dz:
+        out = axis_take(out, nz, dz, 0)
+    return out
+
+
+def aligned_path_of(proj_file: str, out_dir: str | None = None) -> str:
+    base = os.path.splitext(os.path.basename(proj_file))[0] + ALIGN_SUFFIX + ".h5"
+    return os.path.join(out_dir or os.path.dirname(os.path.abspath(proj_file)), base)
+
+
+def write_aligned(proj_file: str, shifts: dict, out_file: str | None = None,
+                  chunk: int = 8, progress=None, stop=None) -> str:
+    """Write ``<name>_aligned.h5``: every group / dataset / attribute of
+    ``proj_file`` copied, ``/exchange/data`` replaced by the normalised,
+    shifted projections (uint16 × ALIGN_SCALE), flats = ALIGN_SCALE,
+    darks = 0, and the shifts under ``/process/registration``. Written to a
+    temporary name and renamed at the end, so a failure leaves no partial
+    file behind."""
+    out_file = out_file or aligned_path_of(proj_file)
+    if os.path.abspath(out_file) == os.path.abspath(proj_file):
+        raise ValueError("refusing to overwrite the raw file")
+    tmp = out_file + ".writing"
+    dx, dz = np.asarray(shifts["dx"], float), np.asarray(shifts["dz"], float)
+    with h5py.File(proj_file, "r", locking=False) as src:
+        d = src["/exchange/data"]
+        nproj, nz, nx = d.shape
+        need = nproj * nz * nx * 2
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(out_file))).free
+        if free < need * 1.05:
+            raise OSError(f"not enough free space for {os.path.basename(out_file)}: "
+                          f"needs {need / 1e9:.1f} GB, {free / 1e9:.1f} GB free")
+        flat, dark = _flat_dark(src)
+        den = np.maximum(flat - dark, 1.0)
+        try:
+            with h5py.File(tmp, "w", locking=False) as dst:
+                for k, v in src.attrs.items():
+                    dst.attrs[k] = v
+                for name in src:
+                    if name != "exchange":
+                        src.copy(src[name], dst, name=name)
+                ex = dst.create_group("exchange")
+                for k, v in src["exchange"].attrs.items():
+                    ex.attrs[k] = v
+                for name in src["exchange"]:
+                    if name not in ("data", "data_white", "data_dark"):
+                        src.copy(src["exchange"][name], ex, name=name)
+                nf = src["/exchange/data_white"].shape[0]
+                ex.create_dataset("data_white", data=np.full((nf, nz, nx), ALIGN_SCALE, np.uint16))
+                ex.create_dataset("data_dark", data=np.zeros((1, nz, nx), np.uint16))
+                out = ex.create_dataset("data", shape=(nproj, nz, nx), dtype=np.uint16,
+                                        chunks=(1, nz, nx))
+                for k, v in d.attrs.items():
+                    out.attrs[k] = v
+                for i0 in range(0, nproj, chunk):
+                    if stop is not None and stop():
+                        raise InterruptedError("stopped")
+                    t = (d[i0:i0 + chunk].astype(np.float32) - dark) / den
+                    res = np.empty(t.shape, np.uint16)
+                    for j in range(len(t)):
+                        i = i0 + j
+                        sh = _shift_image(t[j], dz[i], dx[i])
+                        res[j] = np.clip(sh * ALIGN_SCALE + 0.5, 0, 65535)
+                    out[i0:i0 + len(t)] = res
+                    if progress:
+                        progress(min(nproj, i0 + chunk), nproj)
+                g = dst.require_group("process").create_group("registration")
+                g.create_dataset("dx", data=dx)
+                g.create_dataset("dz", data=dz)
+                g.attrs["source_file"] = os.path.abspath(proj_file)
+                g.attrs["method"] = "row-profile xcorr (z) + centre-of-mass sinusoid (x)"
+                g.attrs["scale"] = ALIGN_SCALE
+            os.replace(tmp, out_file)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    return out_file
+
+
+def register_projections(proj_file: str, out_file: str | None = None,
+                         min_shift: float = 0.5, progress=None, stop=None,
+                         force: bool = False) -> dict:
+    """Measure the motion and, if any shift reaches ``min_shift`` px, write
+    the aligned copy. Nothing is written when the measurement is not
+    reliable (see ``reasons``) unless ``force``. ``progress(stage, done, total)``; returns the
+    measurement plus ``out_file`` (None when nothing was written)."""
+    sh = measure_projection_shifts(
+        proj_file, progress=(lambda a, b: progress("measure", a, b)) if progress else None,
+        stop=stop)
+    sh["out_file"] = None
+    if not sh["reliable"] and not force:
+        return sh
+    if max(sh["max_dx"], sh["max_dz"]) >= min_shift:
+        sh["out_file"] = write_aligned(
+            proj_file, sh, out_file,
+            progress=(lambda a, b: progress("write", a, b)) if progress else None,
+            stop=stop)
+    return sh
+
+
 def _cmd_get(cmd: list[str], flag: str):
     for i, tok in enumerate(cmd[:-1]):
         if tok == flag:

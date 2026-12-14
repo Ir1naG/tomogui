@@ -242,6 +242,52 @@ Automatic crop after every Full
    crop** there is no preview: check a first result with the Auto Crop
    button before ticking it for a whole batch.
 
+.. _register:
+
+Projection registration (sample motion)
+---------------------------------------
+
+**Register** (next to *Auto Crop*) corrects sample motion during the scan
+for the checked files (or the highlighted one). TomoCuPy cannot apply
+per-projection shifts, so a corrected copy is written next to the raw file
+as ``<name>_aligned.h5`` and added to the table; reconstruct that file as
+usual. The raw file is never changed.
+
+How the motion is measured
+   - **Vertical:** in parallel-beam geometry the attenuation summed along a
+     detector row is the same at every angle while the sample stays in the
+     field. Each projection's row profile is matched to the median profile
+     (least squares, sub-pixel), in two passes.
+   - **Horizontal:** the sample's centre of mass follows
+     ``c + a cos θ + b sin θ``. A robust fit (outliers down-weighted) gives
+     that path; the residuals are the motion. ``c`` is kept, so the
+     rotation axis does not move and the COR stays valid.
+   - Projections with abnormal total attenuation (blocked views, beam
+     drop-outs) are left out of the fit and get interpolated shifts.
+
+The corrected file
+   Projections are flat / dark normalised, then shifted (bilinear,
+   sub-pixel) — normalising first keeps the detector's flat-field pattern
+   in place, so no rings are added. They are stored as uint16 scaled by
+   16384, with constant flats (16384) and zero darks, so TomoCuPy's own
+   normalisation returns the same values. All other groups and metadata
+   are copied; the shifts are stored under ``/process/registration``
+   (``dx``, ``dz``). The file is written under a temporary name and renamed
+   when complete, and needs as much free space as the raw file.
+
+When nothing is written
+   - The measurement is **not reliable**: the total attenuation varies by
+     more than 15 % over the angles (the sample is not fully in the field
+     of view — material or a holder enters / leaves the view), or a
+     vertical shift reaches the search limit (10 % of the height). The log
+     gives the reason.
+   - No shift reaches 0.5 px.
+
+Each file is read twice (measure, then write); clicking **Stop Register**
+stops after the current chunk, leaving no partial file. From the command
+line: ``tomogui-cli register FILE.h5 [--dry-run] [--shifts s.json]
+[--force]``.
+
 Output folders
 --------------
 

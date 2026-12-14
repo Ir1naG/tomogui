@@ -74,7 +74,8 @@ from .batch_progress_window import ProgressWindow, JobQueueWindow
 from .headless import (detect_blocked_views, format_blocked_views,
                        sample_recon_volume, crop_box_from_sample, crop_is_noop,
                        apply_crop, nsino_from_projections,
-                       rows_from_projection)
+                       rows_from_projection, register_projections,
+                       aligned_path_of, ALIGN_SUFFIX)
 from .claude_panel import ClaudePanel
 
 
@@ -304,6 +305,33 @@ class CropWorker(QThread):
                 self.failed.emit(recon, str(e))
 
 
+class RegisterWorker(QThread):
+    """Projection registration off the GUI thread, one file after another."""
+    progress = pyqtSignal(str, str, int, int)   # proj, stage, done, total
+    done = pyqtSignal(str, dict)                # proj, result
+    failed = pyqtSignal(str, str)               # proj, message
+
+    def __init__(self, files, parent=None, force=False):
+        super().__init__(parent)
+        self.files, self.force, self._stop = files, force, False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        for proj in self.files:
+            if self._stop:
+                break
+            try:
+                r = register_projections(
+                    proj, force=self.force,
+                    progress=lambda st, a, b, _p=proj: self.progress.emit(_p, st, a, b),
+                    stop=lambda: self._stop)
+                self.done.emit(proj, r)
+            except Exception as e:
+                self.failed.emit(proj, str(e))
+
+
 class TomoGUI(QWidget):
     def __init__(self):
         super().__init__()
@@ -356,6 +384,7 @@ class TomoGUI(QWidget):
         self._blocked_last_auto = None  # last value auto-filled into the Geometry field
         self._blocked_worker = None
         self._crop_worker = None
+        self._register_worker = None
         self._auto_crop_pending = []     # [(proj, recon)] waiting for the auto-crop worker
         self._auto_crop_worker = None
         self._infer_ok = set()   # files whose batch AI job exited 0 this run
@@ -893,6 +922,18 @@ class TomoGUI(QWidget):
         )
         self.crop_btn.clicked.connect(self._auto_crop)
         batch_ops.addWidget(self.crop_btn)
+        self.register_btn = QPushButton("Register")
+        self.register_btn.setStyleSheet("QPushButton { font-size: 10.5pt; color: #6a1b9a; }")
+        self.register_btn.setToolTip(
+            "Correct sample motion in the projections of the checked files (or "
+            "the highlighted one). Vertical motion: row profiles matched across "
+            "angles; horizontal: centre of mass against its sinusoid. Writes "
+            "<name>_aligned.h5 next to the raw file (raw untouched, same size), "
+            "which is added to the table for reconstruction. Needs the sample "
+            "inside the field of view; otherwise nothing is written. Click "
+            "again while running to stop.")
+        self.register_btn.clicked.connect(self._register_projections)
+        batch_ops.addWidget(self.register_btn)
         batch_ops.addWidget(QLabel("max Δ:"))
         self.cor_outlier_max = QDoubleSpinBox()
         self.cor_outlier_max.setRange(1.0, 1000.0)
@@ -7630,6 +7671,80 @@ class TomoGUI(QWidget):
         while busy():
             QApplication.processEvents()
             time.sleep(0.1)
+
+    # ----- projection registration (Register button) -----
+    def _register_projections(self):
+        w = self._register_worker
+        if w is not None and w.isRunning():
+            w.stop()
+            self.log_output.append('<span style="color:orange;">Register: stopping…</span>')
+            return
+        files = [fi.get('path') for fi in self.batch_file_main_list
+                 if fi['checkbox'].isChecked() and fi.get('path')]
+        if not files and self.highlight_scan:
+            files = [self.highlight_scan]
+        files = [f for f in files
+                 if not os.path.splitext(os.path.basename(f))[0].endswith(ALIGN_SUFFIX)]
+        if not files:
+            QMessageBox.warning(self, "Register", "No files selected (already aligned files are skipped).")
+            return
+        exist = [f for f in files if os.path.exists(aligned_path_of(f))]
+        if exist:
+            r = QMessageBox.question(
+                self, "Register",
+                f"{len(exist)} file(s) already have an {ALIGN_SUFFIX}.h5 copy; "
+                "replace them?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                files = [f for f in files if f not in exist]
+                if not files:
+                    return
+        self.log_output.append(
+            f'<span style="color:#6a1b9a;">Register: {len(files)} file(s); each is read '
+            f'twice (measure, then write {ALIGN_SUFFIX}.h5)…</span>')
+        self._register_last = {}
+        w = RegisterWorker(files, self)
+        w.progress.connect(self._on_register_progress)
+        w.done.connect(self._on_register_done)
+        w.failed.connect(lambda p, m: self.log_output.append(
+            f'<span style="color:red;">Register: {os.path.basename(p)}: {html.escape(m)}</span>'))
+        w.finished.connect(self._on_register_finished)
+        self._register_worker = w
+        self.register_btn.setText("Stop Register")
+        w.start()
+
+    def _on_register_progress(self, proj, stage, done, total):
+        pct = int(100 * done / max(1, total)) // 25 * 25
+        key = (proj, stage)
+        if self._register_last.get(key) != pct:
+            self._register_last[key] = pct
+            self.log_output.append(
+                f'<span style="color:#888;">Register: {os.path.basename(proj)} '
+                f'{"measuring" if stage == "measure" else "writing"} {pct} %</span>')
+
+    def _on_register_done(self, proj, r):
+        name = os.path.basename(proj)
+        motion = (f'vertical rms {r["rms_dz"]:.2f} px (max {r["max_dz"]:.1f}), '
+                  f'horizontal rms {r["rms_dx"]:.2f} px (max {r["max_dx"]:.1f})')
+        if not r["reliable"]:
+            self.log_output.append(
+                f'<span style="color:orange;">Register: {name}: not reliable — '
+                f'{html.escape("; ".join(r["reasons"]))}. Nothing written.</span>')
+        elif r["out_file"]:
+            self.log_output.append(
+                f'<span style="color:#6a1b9a;">Register: {name}: {motion} → '
+                f'{os.path.basename(r["out_file"])}</span>')
+        else:
+            self.log_output.append(
+                f'<span style="color:#888;">Register: {name}: {motion}; no motion to '
+                f'correct, nothing written.</span>')
+
+    def _on_register_finished(self):
+        self.register_btn.setText("Register")
+        self.log_output.append('<span style="color:#6a1b9a;">Register: done.</span>')
+        try:
+            self.refresh_main_table()     # show the new _aligned.h5 files
+        except Exception as e:
+            self.log_output.append(f'<span style="color:orange;">Register: table refresh: {e}</span>')
 
     def _on_crop_failed(self, recon, msg):
         self.log_output.append(

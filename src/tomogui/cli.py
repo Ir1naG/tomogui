@@ -628,6 +628,37 @@ def cmd_autorows(args) -> int:
     return H.run_autorows(cmd, margin=args.margin, dry_run=args.dry_run)
 
 
+def cmd_register(args) -> int:
+    rc = 0
+    for f in args.files:
+        if not os.path.isfile(f):
+            print(f"{f}: not found", file=sys.stderr)
+            rc = 1
+            continue
+        if args.dry_run:
+            r = H.measure_projection_shifts(f)
+            r["out_file"] = None
+        else:
+            r = H.register_projections(f, out_file=args.out, min_shift=args.min_shift,
+                                       force=args.force)
+        msg = (f"{os.path.basename(f)}: vertical rms {r['rms_dz']:.2f} px (max {r['max_dz']:.1f}), "
+               f"horizontal rms {r['rms_dx']:.2f} px (max {r['max_dx']:.1f})")
+        if not r["reliable"]:
+            msg += "; NOT reliable: " + "; ".join(r["reasons"])
+            rc = rc or 3
+        msg += f" -> {r['out_file']}" if r["out_file"] else "; nothing written"
+        print(msg)
+        if args.shifts:
+            import json as _json
+            with open(args.shifts if len(args.files) == 1 else
+                      f"{os.path.splitext(args.shifts)[0]}_{os.path.splitext(os.path.basename(f))[0]}.json",
+                      "w") as fh:
+                _json.dump({"theta": r["theta"].tolist(), "dx": r["dx"].tolist(),
+                            "dz": r["dz"].tolist(), "reliable": r["reliable"],
+                            "reasons": r["reasons"]}, fh)
+    return rc
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tomogui-cli",
@@ -813,6 +844,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("tomocupy", nargs=argparse.REMAINDER,
                    help="-- followed by the full tomocupy command")
     s.set_defaults(func=cmd_autorows)
+
+    # register
+    s = sub.add_parser(
+        "register",
+        help="Correct sample motion: write <name>_aligned.h5 with shifted projections",
+        description="Measure per-projection sample motion (vertical: row profiles; "
+                    "horizontal: centre of mass vs. sinusoid) and write a corrected "
+                    "copy next to the raw file. The raw file is not changed.")
+    s.add_argument("files", nargs="+", help="raw projection .h5 files")
+    s.add_argument("--out", default=None, help="output file (single input only)")
+    s.add_argument("--min-shift", type=float, default=0.5,
+                   help="write only if some shift reaches this many px (default 0.5)")
+    s.add_argument("--force", action="store_true",
+                   help="write even when the measurement is flagged not reliable")
+    s.add_argument("--dry-run", action="store_true", help="measure only, write nothing")
+    s.add_argument("--shifts", default=None, help="also save the shifts as JSON")
+    s.set_defaults(func=cmd_register)
 
     # tomolog
     s = sub.add_parser("tomolog", help="Upload a reconstruction to tomolog")
