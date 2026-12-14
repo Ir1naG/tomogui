@@ -635,12 +635,17 @@ def cmd_register(args) -> int:
             print(f"{f}: not found", file=sys.stderr)
             rc = 1
             continue
+        log = (lambda m: print(f"  {m}")) if args.method == "reprojection" else None
         if args.dry_run:
-            r = H.measure_projection_shifts(f)
+            if args.method == "reprojection":
+                r = H.measure_shifts_reprojection(f, rotation_axis=args.cor, gpu=args.gpu, log=log)
+            else:
+                r = H.measure_projection_shifts(f)
             r["out_file"] = None
         else:
             r = H.register_projections(f, out_file=args.out, min_shift=args.min_shift,
-                                       force=args.force)
+                                       force=args.force, method=args.method,
+                                       rotation_axis=args.cor, gpu=args.gpu, log=log)
         msg = (f"{os.path.basename(f)}: vertical rms {r['rms_dz']:.2f} px (max {r['max_dz']:.1f}), "
                f"horizontal rms {r['rms_dx']:.2f} px (max {r['max_dx']:.1f})")
         if not r["reliable"]:
@@ -860,6 +865,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write even when the measurement is flagged not reliable")
     s.add_argument("--dry-run", action="store_true", help="measure only, write nothing")
     s.add_argument("--shifts", default=None, help="also save the shifts as JSON")
+    s.add_argument("--method", choices=["fast", "reprojection"], default="fast",
+                   help="fast: row profiles + centre of mass (sample inside the field); "
+                        "reprojection: projection matching on the GPU (any sample)")
+    s.add_argument("--cor", type=float, default=None,
+                   help="rotation axis in pixels (reprojection; default mid-width)")
+    s.add_argument("--gpu", type=int, default=0, help="GPU for reprojection (default 0)")
     s.set_defaults(func=cmd_register)
 
     # tomolog

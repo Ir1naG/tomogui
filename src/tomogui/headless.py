@@ -936,7 +936,8 @@ def write_aligned(proj_file: str, shifts: dict, out_file: str | None = None,
                 g.create_dataset("dx", data=dx)
                 g.create_dataset("dz", data=dz)
                 g.attrs["source_file"] = os.path.abspath(proj_file)
-                g.attrs["method"] = "row-profile xcorr (z) + centre-of-mass sinusoid (x)"
+                g.attrs["method"] = shifts.get(
+                    "method", "row-profile xcorr (z) + centre-of-mass sinusoid (x)")
                 g.attrs["scale"] = ALIGN_SCALE
             os.replace(tmp, out_file)
         except BaseException:
@@ -948,16 +949,239 @@ def write_aligned(proj_file: str, shifts: dict, out_file: str | None = None,
     return out_file
 
 
+# ─── Registration by re-projection (projection matching) ─────────────────
+
+_RP_SRC = r"""
+extern "C" __global__ void bp(const float* f, float* vol, const float* cs,
+        const float* sn, int nproj, int nz, int n, float c) {
+    long idx = blockDim.x * (long)blockIdx.x + threadIdx.x;
+    long tot = (long)nz * n * n;
+    if (idx >= tot) return;
+    int x = idx % n; int y = (idx / n) % n; long z = idx / ((long)n * n);
+    float xx = x - c, yy = y - c, acc = 0.f;
+    for (int t = 0; t < nproj; t++) {
+        float s = xx * cs[t] + yy * sn[t] + c;
+        int s0 = (int)floorf(s);
+        if (s0 >= 0 && s0 < n - 1) {
+            float w = s - s0;
+            const float* row = f + ((long)t * nz + z) * n;
+            acc += row[s0] * (1.f - w) + row[s0 + 1] * w;
+        }
+    }
+    vol[idx] = acc * 3.14159265f / nproj;
+}
+
+extern "C" __global__ void fp(const float* vol, float* p, const float* cs,
+        const float* sn, int nproj, int nz, int n, float c) {
+    long idx = blockDim.x * (long)blockIdx.x + threadIdx.x;
+    long tot = (long)nproj * nz * n;
+    if (idx >= tot) return;
+    int s = idx % n; long z = (idx / n) % nz; long t = idx / ((long)n * nz);
+    float ss = s - c, ct = cs[t], st = sn[t], acc = 0.f;
+    const float* sl = vol + z * n * n;
+    for (int k = 0; k < n; k++) {
+        float tt = k - c;
+        float x = ss * ct - tt * st + c, y = ss * st + tt * ct + c;
+        int x0 = (int)floorf(x), y0 = (int)floorf(y);
+        if (x0 >= 0 && x0 < n - 1 && y0 >= 0 && y0 < n - 1) {
+            float wx = x - x0, wy = y - y0;
+            const float* r0 = sl + (long)y0 * n;
+            const float* r1 = r0 + n;
+            acc += (r0[x0] * (1.f - wx) + r0[x0 + 1] * wx) * (1.f - wy)
+                 + (r1[x0] * (1.f - wx) + r1[x0 + 1] * wx) * wy;
+        }
+    }
+    p[idx] = acc;
+}
+
+extern "C" __global__ void shift2d(const float* a, float* out, const float* dz,
+        const float* dx, int nproj, int nz, int n) {
+    long idx = blockDim.x * (long)blockIdx.x + threadIdx.x;
+    long tot = (long)nproj * nz * n;
+    if (idx >= tot) return;
+    int s = idx % n; int z = (idx / n) % nz; long t = idx / ((long)n * nz);
+    float zz = fminf(fmaxf(z + dz[t], 0.f), nz - 1.001f);
+    float xx = fminf(fmaxf(s + dx[t], 0.f), n - 1.001f);
+    int z0 = (int)zz, x0 = (int)xx;
+    float wz = zz - z0, wx = xx - x0;
+    const float* b = a + t * (long)nz * n;
+    out[idx] = (b[(long)z0 * n + x0] * (1.f - wx) + b[(long)z0 * n + x0 + 1] * wx) * (1.f - wz)
+             + (b[(long)(z0 + 1) * n + x0] * (1.f - wx) + b[(long)(z0 + 1) * n + x0 + 1] * wx) * wz;
+}
+"""
+
+
+def _rp_kernels():
+    import cupy as cp
+    mod = cp.RawModule(code=_RP_SRC)
+    return mod.get_function("bp"), mod.get_function("fp"), mod.get_function("shift2d")
+
+
+def _read_binned_attenuation(proj_file: str, block: int, chunk: int = 16,
+                             progress=None, stop=None):
+    """All projections, flat/dark normalised, -log, binned ``block``×``block``."""
+    with h5py.File(proj_file, "r", locking=False) as f:
+        d = f["/exchange/data"]
+        nproj, nz, nx = d.shape
+        flat, dark = _flat_dark(f)
+        den = np.maximum(flat - dark, 1.0)
+        if "/exchange/theta" in f and f["/exchange/theta"].shape[0] == nproj:
+            theta = np.deg2rad(f["/exchange/theta"][:].astype(np.float64))
+        else:
+            theta = np.linspace(0, np.pi, nproj, endpoint=False)
+        nzb, nxb = nz // block, nx // block
+        out = np.empty((nproj, nzb, nxb), np.float32)
+        for i0 in range(0, nproj, chunk):
+            if stop is not None and stop():
+                raise InterruptedError("stopped")
+            t = (d[i0:i0 + chunk].astype(np.float32) - dark) / den
+            a = -np.log(np.clip(t, 1e-3, None))
+            out[i0:i0 + len(a)] = a[:, :nzb * block, :nxb * block].reshape(
+                len(a), nzb, block, nxb, block).mean(axis=(2, 4))
+            if progress:
+                progress(min(nproj, i0 + chunk), nproj)
+    return out, theta, (nproj, nz, nx)
+
+
+def _rp_level(a_host, theta, cor_b, dz0, dx0, n_iter, max_shift, kern, log=None,
+              stop=None, batch=64):
+    """Projection matching at one binning. ``dz0``/``dx0`` and the returned
+    shifts are in this level's pixels."""
+    import cupy as cp
+    bp, fp, sh = kern
+    nproj, nz, n = a_host.shape
+    a = cp.asarray(a_host)
+    cs = cp.asarray(np.cos(theta), dtype=cp.float32)
+    sn = cp.asarray(np.sin(theta), dtype=cp.float32)
+    # ramp × Hann filter along the detector row
+    L = 2 * n
+    fr = np.fft.rfftfreq(L)
+    filt = cp.asarray(2 * fr * (0.5 + 0.5 * np.cos(np.pi * fr / fr.max())), dtype=cp.float32)
+    # taper for the cross-correlation
+    wz = np.hanning(nz).astype(np.float32)
+    wx = np.hanning(n).astype(np.float32)
+    win = cp.asarray(np.outer(wz, wx))
+    A = np.stack([np.ones(nproj), np.cos(theta), np.sin(theta)], axis=1)
+    dz, dx = dz0.astype(np.float64).copy(), dx0.astype(np.float64).copy()
+    thr = 256
+    change = np.inf
+    for it in range(n_iter):
+        if stop is not None and stop():
+            raise InterruptedError("stopped")
+        shifted = cp.empty_like(a)
+        tot = a.size
+        sh(((tot + thr - 1) // thr,), (thr,),
+           (a, shifted, cp.asarray(dz, dtype=cp.float32), cp.asarray(dx, dtype=cp.float32),
+            np.int32(nproj), np.int32(nz), np.int32(n)))
+        fl = cp.fft.irfft(cp.fft.rfft(shifted, L, axis=2) * filt, L, axis=2)[:, :, :n]
+        fl = cp.ascontiguousarray(fl, dtype=cp.float32)
+        del shifted
+        vol = cp.empty((nz, n, n), cp.float32)
+        tot = vol.size
+        bp(((tot + thr - 1) // thr,), (thr,),
+           (fl, vol, cs, sn, np.int32(nproj), np.int32(nz), np.int32(n), np.float32(cor_b)))
+        del fl
+        cp.maximum(vol, 0, out=vol)
+        rep = cp.empty_like(a)
+        tot = rep.size
+        fp(((tot + thr - 1) // thr,), (thr,),
+           (vol, rep, cs, sn, np.int32(nproj), np.int32(nz), np.int32(n), np.float32(cor_b)))
+        del vol
+        # cross-correlate each original projection with its re-projection
+        ndz, ndx = np.zeros(nproj), np.zeros(nproj)
+        for i0 in range(0, nproj, batch):
+            pa = a[i0:i0 + batch]
+            pr = rep[i0:i0 + batch]
+            pa = (pa - pa.mean(axis=(1, 2), keepdims=True)) * win
+            pr = (pr - pr.mean(axis=(1, 2), keepdims=True)) * win
+            c = cp.fft.irfft2(cp.fft.rfft2(pa) * cp.conj(cp.fft.rfft2(pr)), s=(nz, n))
+            c = cp.fft.fftshift(c, axes=(1, 2))
+            cz, cx = nz // 2, n // 2
+            c = c[:, cz - max_shift:cz + max_shift + 1, cx - max_shift:cx + max_shift + 1]
+            c = cp.asnumpy(c)
+            for j, cc in enumerate(c):
+                iz, ix = np.unravel_index(int(np.argmax(cc)), cc.shape)
+                ndz[i0 + j] = _subpixel_peak(cc[:, ix]) - max_shift if 0 < iz < cc.shape[0] - 1 else iz - max_shift
+                ndx[i0 + j] = _subpixel_peak(cc[iz, :]) - max_shift if 0 < ix < cc.shape[1] - 1 else ix - max_shift
+        del rep
+        # remove what only moves the whole volume (keeps the COR)
+        ndz -= np.median(ndz)
+        coef, *_ = np.linalg.lstsq(A, ndx, rcond=None)
+        ndx -= A @ coef
+        change = float(max(np.abs(ndz - dz).max(), np.abs(ndx - dx).max()))
+        dz, dx = ndz, ndx
+        if log:
+            log(f"iteration {it + 1}/{n_iter}: largest change {change:.2f} px, "
+                f"rms dz {np.sqrt(np.mean(dz ** 2)):.2f}, rms dx {np.sqrt(np.mean(dx ** 2)):.2f}")
+        if change < 0.05:
+            break
+    del a
+    cp.get_default_memory_pool().free_all_blocks()
+    return dz, dx, change
+
+
+def measure_shifts_reprojection(proj_file: str, rotation_axis: float | None = None,
+                                block: int | None = None, iters=(6, 3),
+                                max_shift_frac: float = 0.08, gpu: int = 0,
+                                progress=None, stop=None, log=None) -> dict:
+    """Sample motion by projection matching: reconstruct (binned FBP), re-
+    project, cross-correlate each projection with its re-projection, apply
+    the shifts, repeat — first at double binning, then at ``block``.
+    Works when the sample fills the field of view. Needs the rotation axis
+    (detector pixels, full resolution); the mid-width is used if missing.
+    Same output keys as :func:`measure_projection_shifts`."""
+    import cupy as cp
+    with h5py.File(proj_file, "r", locking=False) as f:
+        nx = f["/exchange/data"].shape[2]
+    if block is None:
+        block = max(1, 2 ** int(np.ceil(np.log2(max(1.0, nx / 1024)))))
+    cor = float(rotation_axis) if rotation_axis is not None else nx / 2.0
+    with cp.cuda.Device(int(gpu)):
+        kern = _rp_kernels()
+        a, theta, shape = _read_binned_attenuation(proj_file, block, progress=progress, stop=stop)
+        nproj = shape[0]
+        # coarse level: bin the binned data by 2 more
+        nz2, n2 = a.shape[1] // 2, a.shape[2] // 2
+        a2 = a[:, :nz2 * 2, :n2 * 2].reshape(nproj, nz2, 2, n2, 2).mean(axis=(2, 4))
+        dz = np.zeros(nproj)
+        dx = np.zeros(nproj)
+        for lvl, (arr, b, n_it) in enumerate(((a2, 2 * block, iters[0]), (a, block, iters[1]))):
+            if n_it <= 0:
+                continue
+            scale = 2.0 if lvl == 1 else 1.0          # coarse -> fine pixels
+            dz, dx = dz * scale, dx * scale
+            if log:
+                log(f"binning {b}: {arr.shape[2]} px wide, {n_it} iteration(s)")
+            ms = max(2, int(max_shift_frac * arr.shape[2]))
+            dz, dx, change = _rp_level(arr, theta, (cor + 0.5) / b - 0.5, dz, dx, n_it, ms,
+                                       kern, log=log, stop=stop)
+        del a, a2
+    dzf, dxf = dz * block, dx * block
+    reasons = []
+    if change > 0.25:
+        reasons.append(f"did not converge (last change {change * block:.1f} px)")
+    return {"dx": dxf, "dz": dzf, "theta": np.rad2deg(theta), "shape": shape,
+            "reliable": not reasons, "reasons": reasons, "method": "reprojection",
+            "block": block, "rotation_axis": cor,
+            "rms_dx": float(np.sqrt(np.mean(dxf ** 2))), "rms_dz": float(np.sqrt(np.mean(dzf ** 2))),
+            "max_dx": float(np.abs(dxf).max()), "max_dz": float(np.abs(dzf).max())}
+
+
 def register_projections(proj_file: str, out_file: str | None = None,
                          min_shift: float = 0.5, progress=None, stop=None,
-                         force: bool = False) -> dict:
+                         force: bool = False, method: str = "fast",
+                         rotation_axis: float | None = None, gpu: int = 0,
+                         log=None) -> dict:
     """Measure the motion and, if any shift reaches ``min_shift`` px, write
     the aligned copy. Nothing is written when the measurement is not
     reliable (see ``reasons``) unless ``force``. ``progress(stage, done, total)``; returns the
     measurement plus ``out_file`` (None when nothing was written)."""
-    sh = measure_projection_shifts(
-        proj_file, progress=(lambda a, b: progress("measure", a, b)) if progress else None,
-        stop=stop)
+    prog = (lambda a, b: progress("measure", a, b)) if progress else None
+    if method == "reprojection":
+        sh = measure_shifts_reprojection(proj_file, rotation_axis=rotation_axis, gpu=gpu,
+                                         progress=prog, stop=stop, log=log)
+    else:
+        sh = measure_projection_shifts(proj_file, progress=prog, stop=stop)
     sh["out_file"] = None
     if not sh["reliable"] and not force:
         return sh

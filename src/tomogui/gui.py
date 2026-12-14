@@ -310,10 +310,12 @@ class RegisterWorker(QThread):
     progress = pyqtSignal(str, str, int, int)   # proj, stage, done, total
     done = pyqtSignal(str, dict)                # proj, result
     failed = pyqtSignal(str, str)               # proj, message
+    message = pyqtSignal(str, str)              # proj, text
 
-    def __init__(self, files, parent=None, force=False):
+    def __init__(self, files, parent=None, force=False, method="fast", cors=None, gpu=0):
         super().__init__(parent)
         self.files, self.force, self._stop = files, force, False
+        self.method, self.cors, self.gpu = method, cors or {}, gpu
 
     def stop(self):
         self._stop = True
@@ -324,9 +326,11 @@ class RegisterWorker(QThread):
                 break
             try:
                 r = register_projections(
-                    proj, force=self.force,
+                    proj, force=self.force, method=self.method,
+                    rotation_axis=self.cors.get(proj), gpu=self.gpu,
                     progress=lambda st, a, b, _p=proj: self.progress.emit(_p, st, a, b),
-                    stop=lambda: self._stop)
+                    stop=lambda: self._stop,
+                    log=lambda m, _p=proj: self.message.emit(_p, m))
                 self.done.emit(proj, r)
             except Exception as e:
                 self.failed.emit(proj, str(e))
@@ -934,6 +938,15 @@ class TomoGUI(QWidget):
             "again while running to stop.")
         self.register_btn.clicked.connect(self._register_projections)
         batch_ops.addWidget(self.register_btn)
+        self.register_method = QComboBox()
+        self.register_method.addItems(["fast", "reprojection"])
+        self.register_method.setToolTip(
+            "fast: row profiles + centre of mass; seconds to minutes, needs the "
+            "sample inside the field of view.\n"
+            "reprojection: reconstruct, re-project, match each projection to its "
+            "re-projection, repeat (GPU of the Full GPU box). Minutes per scan; "
+            "works when the sample fills the field of view. Uses each row's COR.")
+        batch_ops.addWidget(self.register_method)
         batch_ops.addWidget(QLabel("max Δ:"))
         self.cor_outlier_max = QDoubleSpinBox()
         self.cor_outlier_max.setRange(1.0, 1000.0)
@@ -7703,10 +7716,26 @@ class TomoGUI(QWidget):
                 if not files:
                     return
         self.log_output.append(
-            f'<span style="color:#6a1b9a;">Register: {len(files)} file(s); each is read '
-            f'twice (measure, then write {ALIGN_SUFFIX}.h5)…</span>')
+            f'<span style="color:#6a1b9a;">Register ({self.register_method.currentText()}): '
+            f'{len(files)} file(s); each is read twice (measure, then write '
+            f'{ALIGN_SUFFIX}.h5)…</span>')
         self._register_last = {}
-        w = RegisterWorker(files, self)
+        method = self.register_method.currentText()
+        cors = {}
+        if method == "reprojection":
+            for f in files:
+                row = self._find_row_by_filepath(f)
+                try:
+                    cors[f] = float(self.batch_file_main_list[row]['cor_input'].text().strip())
+                except (TypeError, ValueError, IndexError, KeyError):
+                    self.log_output.append(
+                        f'<span style="color:orange;">Register: {os.path.basename(f)} has no COR in '
+                        f'the table; using the detector mid-width. Set the COR first for a '
+                        f'reliable result.</span>')
+        w = RegisterWorker(files, self, method=method, cors=cors,
+                           gpu=int(self.cuda_full_box.value()))
+        w.message.connect(lambda p, m: self.log_output.append(
+            f'<span>Register: {os.path.basename(p)}: {html.escape(m)}</span>'))
         w.progress.connect(self._on_register_progress)
         w.done.connect(self._on_register_done)
         w.failed.connect(lambda p, m: self.log_output.append(

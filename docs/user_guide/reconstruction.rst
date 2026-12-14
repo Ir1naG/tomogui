@@ -275,18 +275,35 @@ The corrected file
    (``dx``, ``dz``). The file is written under a temporary name and renamed
    when complete, and needs as much free space as the raw file.
 
+Re-projection method
+   Choose **reprojection** in the selector next to *Register* for samples
+   that fill the field of view (where the fast method above refuses).
+   The projections are read once, binned to about 800 px width; then on
+   the GPU set in the *Full* GPU box: shift the projections by the current
+   estimate → reconstruct (FBP) → re-project the volume → cross-correlate
+   each projection with its re-projection (2-D, sub-pixel) → new shifts.
+   Six iterations run at double binning, then three at the working
+   binning. Shift components that only move the whole volume (mean
+   vertical shift; ``c + a cos θ + b sin θ`` horizontally) are removed,
+   so the COR stays valid. It uses each row's COR from the table (set it
+   first; the mid-width is used otherwise) and takes minutes per scan.
+   The log shows each iteration; a result whose shifts still change by
+   more than ¼ binned pixel at the end is flagged *did not converge* and
+   not written.
+
 When nothing is written
-   - The measurement is **not reliable**: the total attenuation varies by
-     more than 15 % over the angles (the sample is not fully in the field
-     of view — material or a holder enters / leaves the view), or a
-     vertical shift reaches the search limit (10 % of the height). The log
-     gives the reason.
+   - The measurement is **not reliable**: with the fast method, the total
+     attenuation varies by more than 15 % over the angles (the sample is
+     not fully in the field of view — material or a holder enters /
+     leaves the view — use *reprojection*), or a vertical shift reaches
+     the search limit (10 % of the height); with re-projection, it did not
+     converge. The log gives the reason.
    - No shift reaches 0.5 px.
 
 Each file is read twice (measure, then write); clicking **Stop Register**
 stops after the current chunk, leaving no partial file. From the command
-line: ``tomogui-cli register FILE.h5 [--dry-run] [--shifts s.json]
-[--force]``.
+line: ``tomogui-cli register FILE.h5 [--method fast|reprojection]
+[--cor C] [--gpu N] [--dry-run] [--shifts s.json] [--force]``.
 
 Output folders
 --------------
