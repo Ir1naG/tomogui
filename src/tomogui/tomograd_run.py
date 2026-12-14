@@ -223,15 +223,26 @@ def main(argv=None) -> int:
             return _fail(r)
         import tifffile
         best = None
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _write(item):
+            stack, row, i, c = item
+            img = np.asarray(stack[i], dtype=np.float32)
+            tifffile.imwrite(os.path.join(stem, f"recon_slice{row:04d}_center{c:05.2f}.tiff"), img)
+            return _entropy_sharpness(img) if want_ai else None
+
+        want_ai = args.rotation_axis_method == "ai"
+        t_w = time.time()
         for st in r["stacks"]:
-            stack = np.load(st["npy"])
-            for i, c in enumerate(r["centers"]):
-                img = np.asarray(stack[i], dtype=np.float32)
-                tifffile.imwrite(os.path.join(stem, f"recon_slice{st['row']:04d}_center{c:05.2f}.tiff"), img)
-                if args.rotation_axis_method == "ai" and st is r["stacks"][0]:
-                    e = _entropy_sharpness(img)
-                    if best is None or e < best[0]:
-                        best = (e, c)
+            stack = np.load(st["npy"], mmap_mode="r")      # memory-mapped: no 8 GB host copy
+            items = [(stack, st["row"], i, c) for i, c in enumerate(r["centers"])]
+            with ThreadPoolExecutor(max_workers=8) as ex:  # parallel writes (NFS Recon Folders)
+                scores = list(ex.map(_write, items))
+            if want_ai and st is r["stacks"][0]:
+                e, c = min(zip(scores, r["centers"]))
+                best = (e, c)
+            del stack
+        _log(f"try: sweep {r.get('elapsed_s', 0):.1f} s, tiff writing {time.time() - t_w:.1f} s")
         shutil.rmtree(tmp_root, ignore_errors=True)
         _rm(marker)
         for wmsg in r.get("warnings") or []:
