@@ -5503,15 +5503,27 @@ class TomoGUI(QWidget):
                 else:
                     # Interactive "Full" click: read from the row that OWNS
                     # this file, not whichever row is highlighted now.
+                    cor_txt = ""
                     try:
                         cor_src_row = (target_row if target_row is not None
                                        else self.highlight_row)
-                        cor_value = float(self.batch_file_main_list[cor_src_row]
-                                          ['cor_input'].text().strip())
-                    except (ValueError, TypeError, IndexError, KeyError):
+                        cor_txt = self.batch_file_main_list[cor_src_row]['cor_input'].text().strip()
+                    except (TypeError, IndexError, KeyError, AttributeError):
+                        pass
+                    if not cor_txt and self.cor_input.text().strip():
+                        # no COR in the file's row (Add COR not used): fall back to
+                        # the Try-bar COR, as the batch path does
+                        cor_txt = self.cor_input.text().strip()
                         self.log_output.append(
-                            '<span style="color:red;">[ERROR] Invalid Full '
-                            f'COR value for {os.path.basename(proj_file)}</span>')
+                            f'<span style="color:orange;">No COR in the row of {os.path.basename(proj_file)}: '
+                            f'using the Try-bar COR = {cor_txt}</span>')
+                    try:
+                        cor_value = float(cor_txt)
+                    except ValueError:
+                        self.log_output.append(
+                            '<span style="color:red;">[ERROR] Invalid Full COR value '
+                            f'{cor_txt!r} for {os.path.basename(proj_file)}: set the COR column of the '
+                            'file (View Try + Add COR) or the Try-bar COR</span>')
                         return
             if cor_value is None:
                 cor_args = ["--rotation-axis-auto", "auto"]
@@ -5764,16 +5776,32 @@ class TomoGUI(QWidget):
         proj_file = self.highlight_scan
         row = self.highlight_row
         idx = self.slice_slider.value()
-        cor_file = self.preview_files[idx]
-        if not os.path.exists(proj_file) or not os.path.exists(cor_file):
-          self.log_output.append(f'<span style="color:red;">Missing try data folder or projection file</span>')
-          return
-        cor_nm = os.path.basename(cor_file)
-        try:
-            cor_value = cor_nm.split("center")[1].split(".tiff")[0]
-        except IndexError:
-          self.log_output('<span style="color:red;">[ERROR] Value not found in expected format, cannot add COR</span>')
-          return
+        if not proj_file or not os.path.exists(proj_file) or row is None:
+            self.log_output.append('<span style="color:red;">Add COR: select a file in the table first</span>')
+            return
+        cor_value = None
+        cor_file = (self.preview_files[idx] if self.preview_files and 0 <= idx < len(self.preview_files)
+                    else None)
+        if cor_file is not None and "center" in os.path.basename(cor_file):
+            # COR of the Try slice shown in the viewer (recon_slice####_center####.##.tiff)
+            try:
+                cor_value = os.path.basename(cor_file).split("center")[1].split(".tif")[0]
+                float(cor_value)
+            except (IndexError, ValueError):
+                cor_value = None
+        if cor_value is None:
+            # no Try slice in the viewer: take the Try-bar COR
+            bar = self.cor_input.text().strip()
+            try:
+                float(bar)
+            except ValueError:
+                self.log_output.append('<span style="color:red;">Add COR: no Try slice in the viewer and no '
+                                       'COR in the Try bar; run Try + View Try, or type the COR in the Try bar'
+                                       '</span>')
+                return
+            cor_value = bar
+            self.log_output.append(f'<span style="color:orange;">Add COR: no Try slice in the viewer, '
+                                   f'using the Try-bar COR = {cor_value}</span>')
         json_path = os.path.join(data_folder, "rot_cen.json")
         if os.path.exists(json_path):
             with open(json_path, "r") as f:

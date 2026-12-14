@@ -25,6 +25,7 @@ import os
 import shutil
 import sys
 import time
+from typing import Optional
 
 
 # TomoCuPy's console colours (TomoGUI colours its log from them): INFO green, WARNING yellow, ERROR red
@@ -62,6 +63,54 @@ def _parse_nsino(s: str):
     if s.startswith("["):
         return [float(x) for x in json.loads(s)]
     return [float(s)]
+
+
+def _local_staging(info: dict, rows, scan: str) -> Optional[str]:
+    """Fast local place for tomograd's temporary sinogram staging copy (by default it goes next to the output,
+    i.e. onto the NFS Recon Folder: 55 GB of extra network writes for a 1800 x 2426 x 3232 scan). Tries
+    $TOMOGUI_SCRATCH, /dev/shm (RAM disk), then the local temp dir; needs 1.5x the staged size + 8 GB free.
+    The path carries this process id (kept by the exec into tomograd), so copies left by a stopped run are
+    removed at the start of the next run."""
+    import getpass
+    import tempfile
+    sh = info.get("shape") or {}
+    try:
+        nv, nr, nc = int(sh["views"]), int(sh["rows"]), int(sh["cols"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if rows:
+        nr = max(1, int(rows[1]) - int(rows[0]))
+    need = 1.5 * nv * nr * nc * 4 + 8e9
+    user = getpass.getuser()
+    for base in [os.environ.get("TOMOGUI_SCRATCH"), "/dev/shm", tempfile.gettempdir()]:
+        if not base or not os.path.isdir(base):
+            continue
+        root = os.path.join(base, f"tomogui_{user}")
+        try:
+            os.makedirs(root, exist_ok=True)
+            _clean_stale_staging(root)
+            if shutil.disk_usage(root).free < need:
+                continue
+        except OSError:
+            continue
+        return os.path.join(root, f"{scan}.{os.getpid()}.staging.zarr")
+    return None
+
+
+def _clean_stale_staging(root: str) -> None:
+    for name in os.listdir(root):
+        parts = name.rsplit(".staging.zarr", 1)[0].rsplit(".", 1)
+        if not name.endswith((".staging.zarr", ".staging.zarr.progress")) or len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[1])
+            os.kill(pid, 0)             # still running: keep
+            continue
+        except (ValueError, ProcessLookupError):
+            pass
+        except PermissionError:
+            continue
+        shutil.rmtree(os.path.join(root, name), ignore_errors=True)
 
 
 def _rm(path: str) -> None:
@@ -160,6 +209,13 @@ def main(argv=None) -> int:
     # exec'd `tomograd recon`); TOMOGRAD_LOG_COLOR=0 or NO_COLOR turn them off
     if "TOMOGRAD_LOG_COLOR" not in os.environ and not os.environ.get("NO_COLOR"):
         os.environ["TOMOGRAD_LOG_COLOR"] = "1"
+    # the Try sweep runs tomograd in this process: its log records and Python warnings go through tomograd's
+    # coloured, de-duplicated handler (not as raw two-line "file:line: UserWarning" output)
+    try:
+        from tomograd.logging_utils import setup_logging
+        setup_logging("INFO")
+    except Exception:
+        pass
     if unknown:
         flags = sorted({u for u in unknown if u.startswith("--") and u != "--tomograd-config-error"})
         if flags:
@@ -294,6 +350,12 @@ def main(argv=None) -> int:
         cfg["output"]["dataset"] = "/exchange/data"
     if args.end_row > args.start_row or (args.end_row < 0 and args.start_row > 0):
         cfg["input"]["rows"] = [max(0, args.start_row), n_rows if args.end_row < 0 else min(n_rows, args.end_row)]
+    if not (partial.get("input") or {}).get("staging_path"):
+        sp = _local_staging(info, cfg["input"].get("rows"), scan)
+        if sp:
+            cfg["input"]["staging_path"] = sp
+            _allow(os.path.dirname(sp))
+            _log(f"temporary staging copy (if tomograd needs one; deleted when the run completes): {sp}")
     try:
         if args.rotation_axis_auto == "auto" and center is None:
             center = auto_center(cfg)
@@ -312,7 +374,12 @@ def main(argv=None) -> int:
     errs = list(v.get("errors") or []) + list(v.get("safety_errors") or [])
     if errs:
         for e in errs:
-            _log(f"config error: {e}", "ERROR")
+            if str(e).startswith("no angles found"):
+                _log(f"{os.path.basename(path)} has no rotation angles (no theta dataset in the file): it is "
+                     "not a tomography scan (2-D / XANES?) and cannot be reconstructed. Select a tomography "
+                     "scan, or set the angles on the Geometry tab.", "ERROR")
+            else:
+                _log(f"cannot run with the current settings: {e}", "ERROR")
         return 2
     est = tools.estimate_resources(cfg)
     _log("estimate: " + TB.format_estimate(est).replace("\n", " | "))
