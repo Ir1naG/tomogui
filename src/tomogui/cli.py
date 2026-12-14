@@ -76,6 +76,8 @@ def _make_session(args, model_required: bool = False) -> H.Session:
         min_score=getattr(args, "min_score", 0.0),
         backend=getattr(args, "backend", None),
         tomograd_exe=getattr(args, "tomograd_exe", None),
+        tomocupy_exe=getattr(args, "tomocupy_exe", None),
+        tomograd_config=getattr(args, "tomograd_config", None),
     )
 
 
@@ -524,11 +526,18 @@ def _add_common_recon_args(p, with_data_folder: bool = True):
     p.add_argument("--quiet", action="store_true",
                    help="Capture subprocess output instead of forwarding")
     p.add_argument("--backend", choices=list(H.RECON_BACKENDS), default=None,
-                   help="Reconstruction backend (default: $TOMOGUI_RECON_BACKEND, "
-                        "else tomocupy). tomograd runs tomograd-tomocupy.")
+                   help="Reconstruction backend (default: $TOMOGUI_RECON_BACKEND, else tomocupy). "
+                        "tomograd runs tomogui-tomograd with --tomograd-config; tomograd-tomocupy "
+                        "runs tomograd's TomoCuPy-compatible CLI.")
     p.add_argument("--tomograd-exe", default=None,
                    help="Path of tomograd-tomocupy (default: "
                         "$TOMOGRAD_TOMOCUPY_EXE, PATH, ~/miniconda3/envs/tomograd/bin)")
+    p.add_argument("--tomocupy-exe", default=None,
+                   help="Path of tomocupy (default: $TOMOCUPY_EXE, PATH, "
+                        "~/miniconda3/envs/tomocupy/bin)")
+    p.add_argument("--tomograd-config", default=None,
+                   help="tomograd config YAML for --backend tomograd (e.g. saved from the "
+                        "GUI's tomograd Run tab)")
 
 
 def _add_ai_args(p):

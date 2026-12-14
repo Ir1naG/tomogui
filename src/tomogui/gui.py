@@ -1,4 +1,5 @@
 import os, sys, glob, json, shutil, time, html
+import importlib.util
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -479,9 +480,11 @@ class TomoGUI(QWidget):
         #==========main tab may===================
         main_tab = QVBoxLayout(first_tab)
         main_tab.setSpacing(6)
-        # Reconstruction backend: tomocupy, or tomograd through its
-        # TomoCuPy-compatible CLI (tomograd-tomocupy: same flags, same output
-        # files, so Try/Full/View work unchanged).
+        # Reconstruction backend: tomocupy (TomoCuPy tabs), tomograd (the
+        # tomograd-native tabs, generated from tomograd's schema; offered only
+        # when tomograd is importable in this env), or tomograd-tomocupy
+        # (tomograd's TomoCuPy-compatible CLI with the TomoCuPy tabs). The
+        # Main-tab workflow (Try/Full/View, batch, Recon Folder) is the same.
         backend_ops = QHBoxLayout()
         backend_ops.setSpacing(4)
         backend_label = QLabel("Reconstruction backend:")
@@ -489,26 +492,44 @@ class TomoGUI(QWidget):
         backend_ops.addWidget(backend_label)
         self.recon_backend_box = QComboBox()
         self.recon_backend_box.setStyleSheet("QComboBox { font-size: 10.5pt; }")
-        self.recon_backend_box.addItems(list(RECON_BACKENDS))
+        self._tomograd_native_ok = importlib.util.find_spec("tomograd") is not None
+        self.recon_backend_box.addItems(
+            [b for b in RECON_BACKENDS if b != "tomograd" or self._tomograd_native_ok])
         try:
             self.recon_backend_box.setCurrentText(resolve_backend())
         except ValueError:
             pass
         self.recon_backend_box.setToolTip(
-            "tomocupy: run tomocupy.\n"
-            "tomograd: run tomograd-tomocupy (tomograd's TomoCuPy-compatible CLI).\n"
+            "tomocupy: TomoCuPy with the TomoCuPy parameter tabs.\n"
+            "tomograd: tomograd with its own tabs (Input ... Run), generated from tomograd's\n"
+            "    schema; needs TomoGUI installed in the tomograd conda env.\n"
+            "tomograd-tomocupy: tomograd's TomoCuPy-compatible CLI with the TomoCuPy tabs.\n"
             "Default from $TOMOGUI_RECON_BACKEND.")
         backend_ops.addWidget(self.recon_backend_box)
+        self.tomocupy_exe_input = QLineEdit()
+        self.tomocupy_exe_input.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.tomocupy_exe_input.setPlaceholderText("tomocupy path (auto)")
+        self.tomocupy_exe_input.setToolTip(
+            "Path of tomocupy (e.g. in its own conda env).\n"
+            "Empty: $TOMOCUPY_EXE, then PATH, then ~/miniconda3/envs/tomocupy/bin/tomocupy.")
+        backend_ops.addWidget(self.tomocupy_exe_input, 1)
         self.tomograd_exe_input = QLineEdit()
         self.tomograd_exe_input.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
         self.tomograd_exe_input.setPlaceholderText("tomograd-tomocupy path (auto)")
         self.tomograd_exe_input.setToolTip(
-            "Path of tomograd-tomocupy (tomograd runs in its own conda env).\n"
+            "Path of tomograd-tomocupy (tomograd may run in its own conda env).\n"
             "Empty: $TOMOGRAD_TOMOCUPY_EXE, then PATH, then ~/miniconda3/envs/tomograd/bin.")
         backend_ops.addWidget(self.tomograd_exe_input, 1)
-        self.recon_backend_box.currentTextChanged.connect(
-            lambda b: self.tomograd_exe_input.setEnabled(b == "tomograd"))
-        self.tomograd_exe_input.setEnabled(self.recon_backend_box.currentText() == "tomograd")
+        self.tomograd_mode_label = QLabel("tomograd (this env)")
+        self.tomograd_mode_label.setStyleSheet("QLabel { font-size: 10.5pt; color: gray; }")
+        backend_ops.addWidget(self.tomograd_mode_label, 1)
+
+        def _exe_fields(b):
+            self.tomocupy_exe_input.setVisible(b == "tomocupy")
+            self.tomograd_exe_input.setVisible(b == "tomograd-tomocupy")
+            self.tomograd_mode_label.setVisible(b == "tomograd")
+        self.recon_backend_box.currentTextChanged.connect(_exe_fields)
+        _exe_fields(self.recon_backend_box.currentText())
         main_tab.addLayout(backend_ops)
         #Row 1 - Try part single file operation.
         # Tightened spacing + narrower combos + no Expanding Try button so
@@ -1083,6 +1104,7 @@ class TomoGUI(QWidget):
         self._build_Performance_tab()
         self._build_ai_tab()
         self._build_advanced_config_tab()
+        self._build_tomograd_tabs()
         # Progress bar
         # self.progress = QProgressBar()
         # self.progress.setRange(0, 0)
@@ -1645,8 +1667,16 @@ class TomoGUI(QWidget):
         """Executable for reconstruction commands, per the Reconstruction backend box."""
         box = getattr(self, "recon_backend_box", None)
         exe = getattr(self, "tomograd_exe_input", None)
+        cexe = getattr(self, "tomocupy_exe_input", None)
         return recon_exe(box.currentText() if box is not None else None,
-                         (exe.text().strip() or None) if exe is not None else None)
+                         (exe.text().strip() or None) if exe is not None else None,
+                         (cexe.text().strip() or None) if cexe is not None else None)
+
+    def _tg_mode(self):
+        """True when the tomograd-native tabs drive the reconstruction."""
+        box = getattr(self, "recon_backend_box", None)
+        return (box is not None and box.currentText() == "tomograd"
+                and getattr(self, "tg_panel", None) is not None)
 
     @staticmethod
     def _cmd_exe(cmd):
@@ -1877,6 +1907,8 @@ class TomoGUI(QWidget):
             return None
 
     def _gather_params_args(self):
+        if self._tg_mode():
+            return self.tg_panel.runner_args()
         args = []
         for flag, (kind, w, include_cb, _default) in self.param_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2051,6 +2083,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(bhard_tab, "Hardening")
 
     def _gather_bhard_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.bhard_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2205,6 +2239,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(phase_tab, "Phase")
 
     def _gather_phase_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.phase_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2352,6 +2388,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(rings_tab, "Rings")
 
     def _gather_rings_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.rings_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2500,6 +2538,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Geometry_tab, "Geometry")
 
     def _gather_Geometry_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.Geometry_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2647,6 +2687,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Data_tab, "Data")
 
     def _gather_Data_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.data_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2798,6 +2840,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Performance_tab, "Performance")
 
     def _gather_Performance_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.perf_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -3566,6 +3610,82 @@ class TomoGUI(QWidget):
             self.recon_path.setText(dialog.selectedFiles()[0])
             self.refresh_main_table()
 
+    # ===== tomograd-native mode =====
+    _TOMOCUPY_TABS = ("Reconstruction", "Hardening", "Phase", "Rings", "Geometry",
+                      "Data", "Performance", "Advanced Config")
+
+    def _build_tomograd_tabs(self):
+        """Add the tomograd tabs (hidden unless backend = tomograd). They are
+        generated from tomograd's schema, so this is skipped (and the
+        tomograd entry removed from the backend box) when tomograd cannot be
+        imported in this env."""
+        self.tg_panel = None
+        self._tg_tab_pages = []
+        self._tomocupy_tab_pages = [self.tabs.widget(i) for i in range(self.tabs.count())
+                                    if self.tabs.tabText(i) in self._TOMOCUPY_TABS]
+        if self._tomograd_native_ok:
+            try:
+                from . import tomograd_backend as TB
+                if not TB.available():
+                    raise ImportError(TB.import_error())
+                from .tomograd_tabs import TomogradPanel, TAB_ORDER
+                self.tg_panel = TomogradPanel(_TomogradHost(self))
+                insert_at = 1                      # right after Main, pipeline order
+                for name in TAB_ORDER:
+                    page = self.tg_panel.tabs[name]
+                    self.tabs.insertTab(insert_at, page, name)
+                    insert_at += 1
+                    self._tg_tab_pages.append(page)
+            except Exception as e:
+                self.tg_panel = None
+                self.log_output.append(
+                    f'<span style="color:orange;">tomograd mode unavailable: {e}</span>')
+                i = self.recon_backend_box.findText("tomograd")
+                if i >= 0:
+                    self.recon_backend_box.removeItem(i)
+        self._tg_saved_use_conf = None
+        self.recon_backend_box.currentTextChanged.connect(self._apply_backend_mode)
+        self._apply_backend_mode()
+
+    def _apply_backend_mode(self, *_):
+        """Show the tomograd tabs in tomograd mode, the TomoCuPy tabs otherwise."""
+        tg = self._tg_mode()
+        for page in self._tomocupy_tab_pages:
+            self.tabs.setTabVisible(self.tabs.indexOf(page), not tg)
+        for page in self._tg_tab_pages:
+            self.tabs.setTabVisible(self.tabs.indexOf(page), tg)
+        # the TomoCuPy config-file path (Advanced Config) does not apply to tomograd
+        if tg:
+            if self._tg_saved_use_conf is None:
+                self._tg_saved_use_conf = self.use_conf_box.isChecked()
+            self.use_conf_box.setChecked(False)
+            self.use_conf_box.setEnabled(False)
+        else:
+            self.use_conf_box.setEnabled(True)
+            if self._tg_saved_use_conf is not None:
+                self.use_conf_box.setChecked(self._tg_saved_use_conf)
+                self._tg_saved_use_conf = None
+
+    def _tg_show_images(self, paths, title="tomograd"):
+        """Show 2-D TIFFs in the viewer with the slider (as View Try does)."""
+        if not paths:
+            return
+        self._close_full_h5()
+        self.full_files = []
+        self.preview_files = list(paths)
+        self._clear_roi()
+        self._reset_view_state()
+        try:
+            self.slice_slider.valueChanged.disconnect()
+        except TypeError:
+            pass
+        self.slice_slider.setMaximum(len(self.preview_files) - 1)
+        self.slice_slider.setValue(len(self.preview_files) // 2)
+        self.slice_slider.valueChanged.connect(self.update_try_slice)
+        self.update_try_slice()
+        self.reset_img_contrast()
+        self.log_output.append(f"{title}: {len(paths)} image(s) in the viewer")
+
     def _recon_folder(self, data_folder=None):
         """Return the active recon folder path.
 
@@ -3933,7 +4053,10 @@ class TomoGUI(QWidget):
             "config_full":     self.config_editor_full.toPlainText(),
             "recon_backend":   self.recon_backend_box.currentText(),
             "tomograd_exe":    self.tomograd_exe_input.text(),
+            "tomocupy_exe":    self.tomocupy_exe_input.text(),
         }
+        if getattr(self, "tg_panel", None) is not None:
+            params["tomograd"] = self.tg_panel.get_state()
         for tab_key, widget_dict in [
             ("params",      self.param_widgets),
             ("bhard",       self.bhard_widgets),
@@ -3967,6 +4090,10 @@ class TomoGUI(QWidget):
                 self.recon_backend_box.setCurrentText(params["recon_backend"])
             if "tomograd_exe" in params:
                 self.tomograd_exe_input.setText(params.get("tomograd_exe") or "")
+            if "tomocupy_exe" in params:
+                self.tomocupy_exe_input.setText(params.get("tomocupy_exe") or "")
+            if "tomograd" in params and getattr(self, "tg_panel", None) is not None:
+                self.tg_panel.set_state(params.get("tomograd") or {})
             for tab_key, widget_dict in [
                 ("params",      self.param_widgets),
                 ("bhard",       self.bhard_widgets),
@@ -4368,6 +4495,18 @@ class TomoGUI(QWidget):
     
     def save_params_to_file(self):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if self._tg_mode():
+            # tomograd mode: the tomograd config YAML, next to TomoGUI's params files
+            fn = os.path.join(self.data_path.text().strip() or os.getcwd(),
+                              f"tomograd_reconparams_{timestamp}.yaml")
+            if self.highlight_scan:
+                self.tg_panel.save_yaml(fn)
+            else:
+                path = self.tg_panel.write_runner_config()
+                if path:
+                    shutil.copyfile(path, fn)
+                    self.log_output.append(f'Saved tomograd params (non-default values) to {fn}')
+            return
         fn = f"{self.data_path.text().strip()}/tomocupy_reconparams_{timestamp}.json"
         params = {} #gather all enabled params
         for widgets in [self.param_widgets, self.phase_widgets, self.Geometry_widgets,
@@ -4402,8 +4541,10 @@ class TomoGUI(QWidget):
             start_dir = os.path.expanduser("/")
         dialog = QFileDialog(self, "Select params folder")
         dialog.setFileMode(QFileDialog.ExistingFile)
-        dialog.setNameFilters(["JSON files (*.json)", "All files (*)"])
-        dialog.selectNameFilter("JSON files (*.json)")
+        dialog.setNameFilters(["JSON files (*.json)"]
+                              + (["tomograd YAML (*.yaml *.yml)"] if getattr(self, "tg_panel", None) else [])
+                              + ["All files (*)"])
+        dialog.selectNameFilter("tomograd YAML (*.yaml *.yml)" if self._tg_mode() else "JSON files (*.json)")
         dialog.setDirectory(start_dir)
         load_fn = None
         if dialog.exec():
@@ -4411,6 +4552,14 @@ class TomoGUI(QWidget):
         if not load_fn or not os.path.isfile(load_fn):
           self.log_output.append(f'<span style="color:red;">Invalid file: {load_fn}</span>')
           return
+        if load_fn.lower().endswith((".yaml", ".yml")):
+            if getattr(self, "tg_panel", None) is None:
+                self.log_output.append('<span style="color:red;">tomograd YAML needs the tomograd mode '
+                                       '(TomoGUI installed in the tomograd env)</span>')
+                return
+            self.recon_backend_box.setCurrentText("tomograd")
+            self.tg_panel.load_yaml(load_fn)
+            return
         with open(load_fn, "r") as f:
             try:
                 params = json.load(f)
@@ -5789,6 +5938,15 @@ class TomoGUI(QWidget):
                 f"{os.path.basename(self.full_files[0])}, last "
                 f"{os.path.basename(self.full_files[-1])}"
             )
+        elif info['kind'] == 'zarr' and _open_zarr_volume(info['h5_path']) is not None:
+            # OME-Zarr / zarr volume (tomograd's default format, TomoCuPy
+            # --save-format zarr): level 0 read slice by slice like the H5.
+            self.full_h5 = _open_zarr_volume(info['h5_path'])
+            self.full_h5_path = info['h5_path']
+            n = int(self.full_h5['/exchange/data'].shape[0])
+            self.full_files = list(range(n))
+            self.log_output.append(
+              f'Full recon: {os.path.basename(info["h5_path"])} (zarr, {n} slices)')
         elif info['kind'] == 'zarr':
             self._blank_viewer()
             self.log_output.append(
@@ -6446,7 +6604,10 @@ class TomoGUI(QWidget):
                 if flag == "raw":
                     return self._raw_h5['/exchange/data'][path, :, :]
                 if flag == "full_h5":
-                    return self.full_h5['/exchange/data'][int(path), :, :]
+                    img = self.full_h5['/exchange/data'][int(path), :, :]
+                    # float16 volumes (tomograd's default output dtype): compute
+                    # contrast in float32
+                    return img.astype(np.float32) if img.dtype == np.float16 else img
                 with Image.open(path) as im:
                     return np.array(im)
             except (OSError, KeyError, ValueError) as exc:
@@ -10390,3 +10551,117 @@ if __name__ == "__main__":
     w.show()
     sys.exit(app.exec_())
 
+
+
+class _TomogradHost:
+    """Hooks of the tomograd tabs into TomoGUI (file list, COR field, viewer, log)."""
+
+    def __init__(self, gui):
+        self.g = gui
+
+    def current_file(self):
+        return self.g.highlight_scan
+
+    def current_cor(self):
+        try:
+            return float(self.g.cor_input.text().strip())
+        except (ValueError, AttributeError):
+            return None
+
+    def set_cor(self, c):
+        self.g.cor_input.setText(f"{float(c):.2f}")
+        try:
+            self.g.cor_method_box.setCurrentText("manual")
+        except Exception:
+            pass
+        # the Full button reads the COR column of the file's row
+        row = self.g.highlight_row
+        w = (self.g.batch_file_main_table.cellWidget(row, 2)
+             if row is not None else None)
+        if w is not None and hasattr(w, "setText"):
+            w.setText(f"{float(c):.2f}")
+        self.g.log_output.append(f"COR set to {float(c):.2f} (Try field and the file's COR column)")
+
+    def log(self, html_text):
+        self.g.log_output.append(html_text)
+
+    def show_images(self, paths, title):
+        self.g._tg_show_images(paths, title)
+
+    def device(self):
+        env = os.environ.get("TOMOGRAD_AGENT_DEVICE")
+        if env:
+            return env
+        try:
+            import torch
+            n = int(self.g.cuda_box_try.value())
+            if torch.cuda.is_available() and n < torch.cuda.device_count():
+                return f"cuda:{n}"
+        except Exception:
+            pass
+        return None
+
+    def recon_folder(self, f=None):
+        return self.g._recon_folder(self.g.data_path.text().strip() or None)
+
+    def config_dir(self):
+        rf = self.recon_folder()
+        if not rf:
+            return os.path.join(os.path.expanduser("~"), ".tomogui", "tomograd")
+        return os.path.join(rf, "tomograd_configs")
+
+    def params_dir(self):
+        return self.g.data_path.text().strip()
+
+    def output_path(self, f, fmt):
+        stem = os.path.join(self.recon_folder() or (os.path.dirname(f) + "_rec"),
+                            f"{os.path.splitext(os.path.basename(f))[0]}_rec")
+        return {"hdf5": stem + ".h5", "zarr": stem + ".zarr", "ome-zarr": stem + ".zarr"}.get(fmt, stem)
+
+    def auto_nsino(self):
+        box = getattr(self.g, "auto_nsino_box", None)
+        return bool(box is not None and box.isChecked())
+
+
+class _ZarrVolume:
+    """Read-only zarr volume with the small h5py-like surface the viewer uses
+    (``vol['/exchange/data'][i]``, ``close()``)."""
+
+    def __init__(self, arr):
+        self._arr = arr
+
+    def __getitem__(self, key):
+        return self._arr
+
+    def close(self):
+        pass
+
+
+def _open_zarr_volume(path):
+    """Level-0 array of a zarr / OME-Zarr store, or None (zarr missing / not 3-D)."""
+    try:
+        import zarr
+    except ImportError:
+        return None
+    try:
+        node = zarr.open(path, mode="r")
+        if hasattr(node, "shape"):
+            arr = node
+        else:
+            arr = None
+            ms = (node.attrs.asdict() if hasattr(node.attrs, "asdict") else dict(node.attrs))
+            ms = ms.get("multiscales") or (ms.get("ome") or {}).get("multiscales")
+            if ms:
+                arr = node[ms[0]["datasets"][0]["path"]]
+            else:
+                for name in ("0", "volume", "exchange/data", "data"):
+                    try:
+                        arr = node[name]
+                        break
+                    except Exception:
+                        continue
+        if arr is None or len(arr.shape) != 3:
+            return None
+        return _ZarrVolume(arr)
+    except Exception:
+        return None

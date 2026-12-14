@@ -44,13 +44,17 @@ os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
 
 # ---------------------------------------------------------------------------
-# Reconstruction backend: tomocupy, or tomograd through its TomoCuPy-compatible
-# CLI (same flags, same output layout). Selected per call, else by the
-# TOMOGUI_RECON_BACKEND env var, else tomocupy.
+# Reconstruction backend, selected per call, else by the TOMOGUI_RECON_BACKEND
+# env var, else tomocupy:
+#   tomocupy           - TomoCuPy (its own conda env is fine, see recon_exe)
+#   tomograd           - tomograd-native mode: tomogui-tomograd (this package's
+#                        runner) in the env TomoGUI runs in; the parameters come
+#                        from a tomograd config YAML (GUI: the tomograd tabs)
+#   tomograd-tomocupy  - tomograd's TomoCuPy-flag-compatible CLI (drop-in)
 # ---------------------------------------------------------------------------
 
-RECON_BACKENDS = ("tomocupy", "tomograd")
-RECON_EXE_NAMES = ("tomocupy", "tomograd-tomocupy")
+RECON_BACKENDS = ("tomocupy", "tomograd", "tomograd-tomocupy")
+RECON_EXE_NAMES = ("tomocupy", "tomograd-tomocupy", "tomogui-tomograd")
 
 
 def resolve_backend(backend: str | None = None) -> str:
@@ -60,19 +64,41 @@ def resolve_backend(backend: str | None = None) -> str:
     return b
 
 
-def recon_exe(backend: str | None = None, tomograd_exe: str | None = None) -> str:
-    """Executable for reconstruction commands. tomograd lives in its own env, so
-    its ``tomograd-tomocupy`` is taken from ``tomograd_exe``, $TOMOGRAD_TOMOCUPY_EXE,
-    PATH, or ~/miniconda3/envs/tomograd/bin, in that order."""
-    if resolve_backend(backend) == "tomocupy":
-        return "tomocupy"
+def _env_bin(env: str, exe: str) -> Path:
+    return Path.home() / "miniconda3" / "envs" / env / "bin" / exe
+
+
+def recon_exe(backend: str | None = None, tomograd_exe: str | None = None,
+              tomocupy_exe: str | None = None) -> str:
+    """Executable for reconstruction commands.
+
+    * tomocupy: ``tomocupy_exe``, $TOMOCUPY_EXE, ``tomocupy`` on PATH (returned
+      as the bare name, exactly as before), ~/miniconda3/envs/tomocupy/bin/tomocupy.
+    * tomograd: ``tomogui-tomograd`` next to the running Python, else PATH.
+    * tomograd-tomocupy: ``tomograd_exe``, $TOMOGRAD_TOMOCUPY_EXE, PATH,
+      ~/miniconda3/envs/tomograd/bin/tomograd-tomocupy.
+    """
+    b = resolve_backend(backend)
+    if b == "tomocupy":
+        for cand in (tomocupy_exe, os.environ.get("TOMOCUPY_EXE")):
+            if cand:
+                return os.path.expanduser(cand)
+        if shutil.which("tomocupy"):
+            return "tomocupy"
+        guess = _env_bin("tomocupy", "tomocupy")
+        return str(guess) if guess.exists() else "tomocupy"
+    if b == "tomograd":
+        cand = Path(sys.executable).parent / "tomogui-tomograd"
+        if cand.exists():
+            return str(cand)
+        return shutil.which("tomogui-tomograd") or "tomogui-tomograd"
     for cand in (tomograd_exe, os.environ.get("TOMOGRAD_TOMOCUPY_EXE")):
         if cand:
             return os.path.expanduser(cand)
     found = shutil.which("tomograd-tomocupy")
     if found:
         return found
-    guess = Path.home() / "miniconda3" / "envs" / "tomograd" / "bin" / "tomograd-tomocupy"
+    guess = _env_bin("tomograd", "tomograd-tomocupy")
     return str(guess) if guess.exists() else "tomograd-tomocupy"
 
 
@@ -108,9 +134,12 @@ class Session:
     ``extra_args``   — list of extra ``--flag value`` pairs appended to every
                        tomocupy command (Reconstruction/Rings/Phase/etc. tab
                        overrides). Deduped by the last-wins rule at dispatch.
-    ``backend``      — ``tomocupy`` or ``tomograd`` (None: $TOMOGUI_RECON_BACKEND,
-                       else tomocupy). See :func:`recon_exe`.
+    ``backend``      — ``tomocupy``, ``tomograd`` or ``tomograd-tomocupy`` (None:
+                       $TOMOGUI_RECON_BACKEND, else tomocupy). See :func:`recon_exe`.
     ``tomograd_exe`` — explicit path of ``tomograd-tomocupy`` (optional).
+    ``tomocupy_exe`` — explicit path of ``tomocupy`` (optional).
+    ``tomograd_config`` — tomograd config YAML for backend ``tomograd``
+                       (partial or complete; TomoCuPy flags are ignored there).
     """
     data_folder: str
     model_path: str | None = None
@@ -122,6 +151,8 @@ class Session:
     min_score: float = 0.0      # optional gate: AI results scoring lower are not saved
     backend: str | None = None
     tomograd_exe: str | None = None
+    tomocupy_exe: str | None = None
+    tomograd_config: str | None = None
 
     def __post_init__(self):
         self.data_folder = str(self.data_folder)
@@ -1467,11 +1498,14 @@ def apply_ai_cor(cmd: list[str], model_path: str,
 
 
 def _base_cmd(proj_file: str, kind: str, session: Session) -> list[str]:
-    return [
-        recon_exe(session.backend, session.tomograd_exe), session.recon_way,
+    cmd = [
+        recon_exe(session.backend, session.tomograd_exe, session.tomocupy_exe), session.recon_way,
         "--reconstruction-type", kind,
         "--file-name", proj_file,
     ]
+    if session.backend == "tomograd" and session.tomograd_config:
+        cmd += ["--tomograd-config", str(session.tomograd_config)]
+    return cmd
 
 
 def build_try_cmd(proj_file: str, session: Session, cor: float | None = None,
