@@ -958,12 +958,17 @@ class TomogradPanel:
             self.host.log("<span style='color:red;'>tomograd parameters: " + "; ".join(errs) + "</span>")
             return None
         d = self.host.config_dir()
-        os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"tomogui_{datetime.now():%Y%m%d_%H%M%S_%f}.yaml")
-        with open(path, "w") as fh:
-            fh.write("# partial tomograd config from TomoGUI (non-default values); "
-                     "tomogui-tomograd completes it per file with tomograd's default_config\n")
-            yaml.safe_dump(TB.expand(ov), fh, sort_keys=False)
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write("# partial tomograd config from TomoGUI (non-default values); "
+                         "tomogui-tomograd completes it per file with tomograd's default_config\n")
+                yaml.safe_dump(TB.expand(ov), fh, sort_keys=False)
+        except OSError as e:
+            self.host.log(f"<span style='color:red;'>Cannot write the tomograd config to {d}: {e.strerror}. "
+                          "Choose a writable Recon Folder.</span>")
+            return None
         return path
 
     def runner_args(self) -> List[str]:

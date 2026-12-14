@@ -51,6 +51,13 @@ def _parse_nsino(s: str):
     return [float(s)]
 
 
+def _rm(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def _allow(path: str) -> None:
     path = os.path.abspath(path)
     cur = [p for p in os.environ.get("TOMOGRAD_AGENT_OUTPUT_ROOTS", "").split(os.pathsep) if p]
@@ -190,8 +197,20 @@ def main(argv=None) -> int:
         w, s = float(args.center_search_width), float(args.center_search_step)
         centers = [round(center + d, 4) for d in np.arange(-w, w, s)] if w > 0 else [center]
         rec = cfg.get("reconstruction", {})
-        tmp = os.path.join(stem, ".tomograd_sweep")
+        # sweep stacks go to local temp space (not the Recon Folder: on NFS that doubled the I/O of a Try);
+        # a marker in the try dir tells View Try that slices are still being produced
+        import tempfile
+        tmp_root = tempfile.mkdtemp(prefix="tomogui_sweep_")
+        _allow(tmp_root)
+        tmp = os.path.join(tmp_root, "sweep")
         os.makedirs(tmp, exist_ok=True)
+        marker = os.path.join(stem, ".tomograd_try_running")
+        open(marker, "w").close()
+        import atexit                    # clean up also when the run fails with an exception
+        atexit.register(_rm, marker)
+        atexit.register(shutil.rmtree, tmp_root, True)
+        import signal                    # Stop button sends SIGTERM: exit normally so atexit runs
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         _log(f"try: {len(centers)} centres {centers[0]:.2f} .. {centers[-1]:.2f} (step {s}), rows {rows}, "
              f"{rec.get('algorithm')}/{rec.get('filter')}")
         t0 = time.time()
@@ -199,7 +218,8 @@ def main(argv=None) -> int:
                                filter=rec.get("filter", "ramp"), iterations=rec.get("iterations"),
                                config=cfg, output_dir=tmp, device=args.device, png=False)
         if not r.get("ok"):
-            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(tmp_root, ignore_errors=True)
+            _rm(marker)
             return _fail(r)
         import tifffile
         best = None
@@ -212,7 +232,8 @@ def main(argv=None) -> int:
                     e = _entropy_sharpness(img)
                     if best is None or e < best[0]:
                         best = (e, c)
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        _rm(marker)
         for wmsg in r.get("warnings") or []:
             _log(f"warning: {wmsg}")
         _log(f"try done: {len(r['centers']) * len(r['stacks'])} slice(s) in {stem} ({time.time() - t0:.1f} s)")

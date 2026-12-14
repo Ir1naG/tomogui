@@ -5859,7 +5859,7 @@ class TomoGUI(QWidget):
                     f'dir for {base} \u2014 expected {try_dir}. Run a Try '
                     f'reconstruction on this file first.</span>'
                 )
-            elif os.path.isdir(os.path.join(try_dir, ".tomograd_sweep")):
+            elif os.path.exists(os.path.join(try_dir, ".tomograd_try_running")):
                 self.log_output.append(
                   f'<span style="color:orange;">View Try: the tomograd Try for {base} is still '
                     f'running (slices are written when the centre sweep finishes); '
