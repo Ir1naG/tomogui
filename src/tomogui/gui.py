@@ -1,4 +1,4 @@
-import os, sys, glob, json, shutil, time
+import os, sys, glob, json, shutil, time, html
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
