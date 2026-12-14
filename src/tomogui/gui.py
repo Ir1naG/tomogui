@@ -266,11 +266,15 @@ class CropWorker(QThread):
     cropped = pyqtSignal(str, str, tuple)      # proj_file, recon_path, new shape
     progress = pyqtSignal(str, int, int)       # recon_path, done, total
     failed = pyqtSignal(str, str)              # recon_path, message
+    skipped = pyqtSignal(str, str, str)        # proj_file, recon_path, reason
 
-    def __init__(self, mode, jobs, parent=None):
+    def __init__(self, mode, jobs, parent=None, thr=0.45, margin=32):
         super().__init__(parent)
         self.mode = mode
-        self.jobs = jobs   # detect: [(proj, recon)]; apply: [(proj, recon, box)]
+        # detect: [(proj, recon)]; apply: [(proj, recon, box)];
+        # auto: [(proj, recon)] — detect, box with thr / margin, crop.
+        self.jobs = jobs
+        self.thr, self.margin = thr, margin
 
     def run(self):
         for job in self.jobs:
@@ -278,6 +282,15 @@ class CropWorker(QThread):
             try:
                 if self.mode == "detect":
                     self.detected.emit(proj, recon, sample_recon_volume(recon))
+                elif self.mode == "auto":
+                    smp = sample_recon_volume(recon)
+                    res = crop_box_from_sample(smp, self.thr, self.margin)
+                    if res.get("empty"):
+                        self.skipped.emit(proj, recon, "volume is empty")
+                    elif crop_is_noop(res["box"], smp["shape"]):
+                        self.skipped.emit(proj, recon, "nothing to crop")
+                    else:
+                        self.cropped.emit(proj, recon, apply_crop(recon, res["box"], None))
                 else:
                     last = [-1]
 
@@ -343,6 +356,8 @@ class TomoGUI(QWidget):
         self._blocked_last_auto = None  # last value auto-filled into the Geometry field
         self._blocked_worker = None
         self._crop_worker = None
+        self._auto_crop_pending = []     # [(proj, recon)] waiting for the auto-crop worker
+        self._auto_crop_worker = None
         self._infer_ok = set()   # files whose batch AI job exited 0 this run
         self._crop_entries = []
         self._crop_review = None   # crop review state while the bar is shown
@@ -572,6 +587,16 @@ class TomoGUI(QWidget):
             "Performance tab are respected."
         )
         single_full_ops.addWidget(self.auto_rows_box)
+        self.auto_crop_box = QCheckBox("Auto crop")
+        self.auto_crop_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_crop_box.setToolTip(
+            "Crop every full reconstruction to the sample as soon as it "
+            "finishes (Full, AI Reco, Batch Full, Batch AI), without the "
+            "review step of the Auto Crop button. Uses the thr / margin of the "
+            "crop bar (default 0.45 / 32 px). Volumes with nothing to crop "
+            "are left as they are. Voxels outside the box are deleted."
+        )
+        single_full_ops.addWidget(self.auto_crop_box)
         single_full_ops.addStretch(1)
         save_log_btn = QPushButton(" Save Log ")
         save_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -5192,6 +5217,7 @@ class TomoGUI(QWidget):
             return
         self._blank_viewer()
         QApplication.processEvents()
+        self._wait_auto_crop(proj_file)   # never rewrite a volume being cropped
         self._release_full_h5_for_write(proj_file)
         QApplication.processEvents()
 
@@ -5280,6 +5306,7 @@ class TomoGUI(QWidget):
                     status_row = target_row
                 self._update_row(row=status_row, color='green', status=status)
                 self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
+                self._queue_auto_crop(proj_file)
                 return True
             else:
                 self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
@@ -7487,6 +7514,10 @@ class TomoGUI(QWidget):
     def _auto_crop(self):
         if self._crop_worker is not None and self._crop_worker.isRunning():
             return
+        if self._auto_crop_busy():
+            QMessageBox.warning(self, "Auto Crop",
+                                "Automatic crops are still running; try again when they finish.")
+            return
         if self.batch_running or self._running_full_file:
             QMessageBox.warning(self, "Auto Crop",
                                 "Wait for the running reconstructions to finish.")
@@ -7526,6 +7557,79 @@ class TomoGUI(QWidget):
         w.finished.connect(self._on_crop_detect_finished)
         self._crop_worker = w
         w.start()
+
+    # ----- automatic crop after each Full (Auto crop box) -----
+    def _auto_crop_busy(self):
+        w = self._auto_crop_worker
+        return bool(self._auto_crop_pending) or (w is not None and w.isRunning())
+
+    def _queue_auto_crop(self, proj):
+        """With *Auto crop* ticked, crop ``proj``'s new full reconstruction
+        in the background (one at a time, no review)."""
+        box = getattr(self, "auto_crop_box", None)
+        if box is None or not box.isChecked() or not proj:
+            return
+        pn = os.path.splitext(os.path.basename(proj))[0]
+        info = self._resolve_full_recon(self.data_path.text().strip(), pn)
+        if info['kind'] == 'h5':
+            recon = info['h5_path']
+        elif info['kind'] == 'tiff':
+            recon = os.path.dirname(info['tiff_files'][0])
+        else:
+            why = "zarr is not supported" if info['kind'] == 'zarr' else "no full reconstruction found"
+            self.log_output.append(
+                f'<span style="color:#888;">Auto crop: {os.path.basename(proj)}: {why}</span>')
+            return
+        if self._crop_review is not None and any(
+                os.path.normpath(e["recon"]) == os.path.normpath(recon)
+                for e in self._crop_review["entries"]):
+            self.log_output.append(
+                f'<span style="color:#888;">Auto crop: {os.path.basename(recon)} is in the '
+                f'crop review; crop it there</span>')
+            return
+        self._release_full_h5_for_write(proj)   # the viewer must not hold the file
+        self._auto_crop_pending.append((proj, recon))
+        self._auto_crop_start()
+
+    def _auto_crop_start(self):
+        w = self._auto_crop_worker
+        if (w is not None and w.isRunning()) or not self._auto_crop_pending:
+            return
+        jobs, self._auto_crop_pending = self._auto_crop_pending, []
+        thr = self._crop_thr.value() if hasattr(self, "_crop_thr") else 0.45
+        margin = self._crop_margin.value() if hasattr(self, "_crop_margin") else 32
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto crop: {", ".join(os.path.basename(r) for _, r in jobs)} '
+            f'(thr {thr:.2f}, margin {margin} px)…</span>')
+        w = CropWorker("auto", jobs, self, thr=thr, margin=margin)
+        w.cropped.connect(self._on_cropped)
+        w.failed.connect(self._on_crop_failed)
+        w.skipped.connect(lambda p, r, why: self.log_output.append(
+            f'<span style="color:#888;">Auto crop: {os.path.basename(r)}: {why}; left as it is</span>'))
+        w.finished.connect(self._auto_crop_start)   # next files that finished meanwhile
+        self._auto_crop_worker = w
+        w.start()
+
+    def _auto_crop_has(self, proj):
+        """True while ``proj``'s reconstruction is queued or being cropped."""
+        if not proj:
+            return False
+        n = os.path.normpath(proj)
+        w = self._auto_crop_worker
+        jobs = list(self._auto_crop_pending) + (list(w.jobs) if w is not None and w.isRunning() else [])
+        return any(os.path.normpath(j[0]) == n for j in jobs)
+
+    def _wait_auto_crop(self, proj=None):
+        """Block (keeping the GUI responsive) until queued auto crops are done
+        — all of them, or only ``proj``'s when given."""
+        busy = (lambda: self._auto_crop_has(proj)) if proj else self._auto_crop_busy
+        if not busy():
+            return
+        self.log_output.append(
+            '<span style="color:#888;">Waiting for the automatic crops to finish…</span>')
+        while busy():
+            QApplication.processEvents()
+            time.sleep(0.1)
 
     def _on_crop_failed(self, recon, msg):
         self.log_output.append(
@@ -8814,6 +8918,7 @@ class TomoGUI(QWidget):
 
             # ── Phase D (optional): upload reconstructions to TomoLog ──
             if run_tomolog:
+                self._wait_auto_crop()   # upload the cropped volumes, not files being rewritten
                 self.log_output.append(
                   '<span style="color:#1a8cff;">── Phase D: TomoLog upload '
                     '(sequential, one file at a time)…</span>'
@@ -9131,6 +9236,7 @@ class TomoGUI(QWidget):
                             else:  # full
                                 # Check output directory for actual slice numbers
                                 status_text, status_color = self._get_full_recon_status(file_info["filename"])
+                                self._queue_auto_crop(file_info.get("path") or file_info.get("file"))
 
                             self._set_status_by_filename(
                                 os.path.basename(file_info["filename"]),
@@ -9421,7 +9527,9 @@ class TomoGUI(QWidget):
 
         elif recon_type == 'full':
             # Same file about to be rewritten by tomocupy — release the
-            # viewer's H5 handle if it points at this dataset.
+            # viewer's H5 handle if it points at this dataset, and let an
+            # automatic crop of its previous volume finish first.
+            self._wait_auto_crop(file_path)
             self._release_full_h5_for_write(file_path)
             recon_way = self.recon_way_box_full.currentText()
             cor_val = file_info['cor_input'].text().strip()

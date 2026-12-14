@@ -156,7 +156,9 @@ Auto Crop
 
 Crops the empty volume around the sample in the full reconstructions of
 the checked rows, after reviewing each box on the viewer planes. See
-:ref:`auto-crop` for the method and the file changes.
+:ref:`auto-crop` for the method and the file changes. With **Auto crop**
+ticked, every Batch Full (and Batch AI Phase C) result is cropped
+automatically as it finishes, without review.
 
 Auto-skip undersized files
 --------------------------

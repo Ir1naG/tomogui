@@ -223,10 +223,24 @@ Cropping
    and **Crop** checks again, in case one was started during the review.
    If only specks are detected, the file is left as it is.
 
+Automatic crop after every Full
+   Tick **Auto crop** (next to *Auto rows*) to make cropping part of the
+   pipeline: each full reconstruction is cropped as soon as it finishes —
+   *Full*, the Full step of *AI Reco*, *Batch Full* and Phase C of *Batch
+   AI Reco* — without the review step. The box is found as above with the
+   crop bar's *thr* / *margin* (default 0.45 / 32 px); volumes with nothing
+   to crop, or empty ones, are left as they are. Crops run one at a time
+   in the background and are logged as ``Auto crop: …``. A new Full of a
+   file waits until its previous volume is cropped, Phase D (TomoLog)
+   waits for all pending crops, and the **Auto Crop** button is refused
+   while automatic crops are running. Unticked by default.
+
 .. warning::
 
    Cropped voxels are deleted. Check the preview — material outside the
-   red box can only be recovered by reconstructing again.
+   red box can only be recovered by reconstructing again. With **Auto
+   crop** there is no preview: check a first result with the Auto Crop
+   button before ticking it for a whole batch.
 
 Output folders
 --------------
