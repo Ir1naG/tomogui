@@ -58,7 +58,11 @@ RECON_EXE_NAMES = ("tomocupy", "tomograd-tomocupy", "tomogui-tomograd")
 
 
 def resolve_backend(backend: str | None = None) -> str:
-    b = (backend or os.environ.get("TOMOGUI_RECON_BACKEND") or "tomocupy").strip().lower()
+    """``backend``, else $TOMOGUI_RECON_BACKEND, else ``tomograd`` when tomograd is importable in this env
+    (TomoGUI installed in the tomograd env), else ``tomocupy``."""
+    import importlib.util
+    default = "tomograd" if importlib.util.find_spec("tomograd") is not None else "tomocupy"
+    b = (backend or os.environ.get("TOMOGUI_RECON_BACKEND") or default).strip().lower()
     if b not in RECON_BACKENDS:
         raise ValueError(f"unknown reconstruction backend {b!r}; choose {' | '.join(RECON_BACKENDS)}")
     return b
