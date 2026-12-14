@@ -77,6 +77,8 @@ class FieldSpec:
     maximum: Optional[float] = None
     children: List["FieldSpec"] = field(default_factory=list)   # kind == group
     method_kind: Optional[str] = None                           # kind == method
+    scale: float = 1.0               # config value = shown value * scale (e.g. mm shown, m stored)
+    config_unit: Optional[str] = None
 
     def tooltip(self) -> str:
         parts = [f"<b>{self.key}</b>"]
@@ -84,7 +86,7 @@ class FieldSpec:
             parts.append(self.description)
         meta = []
         if self.unit:
-            meta.append(f"unit: {self.unit}")
+            meta.append(f"unit: {self.unit}" + (f" (stored in {self.config_unit})" if self.config_unit else ""))
         if self.default is not None or self.nullable:
             meta.append(f"default: {self.default!r}")
         if self.minimum is not None or self.maximum is not None:
@@ -179,6 +181,18 @@ def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     return FieldSpec(key, name, "text", default=default, nullable=True, unit=unit, description=desc)
 
 
+def display_unit(name: str, unit: Optional[str]):
+    """(shown unit, scale) for metre-valued parameters: ``*distance*`` in mm, pixel/voxel sizes in µm."""
+    if unit != "m":
+        return None
+    n = name.lower()
+    if "distance" in n or n in ("dist", "z", "z1", "z2"):
+        return "mm", 1e-3
+    if "pixel" in n or "voxel" in n or n.endswith("size"):
+        return "µm", 1e-6
+    return None
+
+
 def field_from_param(p: Dict[str, Any], key: Optional[str] = None,
                      default_override: Any = UNSET) -> FieldSpec:
     """FieldSpec of one method parameter from ``describe(kind:name)['params']``."""
@@ -190,6 +204,13 @@ def field_from_param(p: Dict[str, Any], key: Optional[str] = None,
     core = [t for t in types if t not in ("null", None)]
     common = dict(unit=p.get("unit"), description=p.get("description", "") or "",
                   required=bool(p.get("required")), minimum=p.get("min"), maximum=p.get("max"))
+    # beamline units in the GUI (as on the TomoCuPy tabs): distances in mm and pixel sizes in µm, stored in metres
+    disp = display_unit(name, p.get("unit"))
+    if disp is not None:
+        u, sc = disp
+        common.update(unit=u, config_unit=p.get("unit"), scale=sc,
+                      minimum=None if p.get("min") is None else p["min"] / sc,
+                      maximum=None if p.get("max") is None else p["max"] / sc)
     if p.get("choices"):
         choices = list(p["choices"])
         if default is not None and default not in choices:

@@ -61,6 +61,17 @@ GEOM_TYPE_KEYS = {
 TRY_DEFAULTS = {"center_search_width": 50.0, "center_search_step": 0.5, "nsino": "0.5"}
 
 
+def _scaled(v: Any, f: float) -> Any:
+    """Multiply numbers (and lists of numbers) by ``f``; other values unchanged."""
+    if f == 1.0 or v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return round(v * f, 12)
+    if isinstance(v, (list, tuple)):
+        return [_scaled(x, f) for x in v]
+    return v
+
+
 def _fmt(v: Any) -> str:
     if v is None:
         return "null"
@@ -98,7 +109,7 @@ class FieldWidget:
             if s.required and s.default is None:
                 w.setPlaceholderText("required")
             elif s.default is not None:
-                w.setPlaceholderText(f"default {_fmt(s.default)}")
+                w.setPlaceholderText(f"default {_fmt(_scaled(s.default, 1 / s.scale))}")
             else:
                 w.setPlaceholderText("default (auto)")
         w.setToolTip(tip)
@@ -131,7 +142,7 @@ class FieldWidget:
             if value is None or value == s.default:
                 w.setText("")
             else:
-                w.setText(_fmt(value))
+                w.setText(_fmt(_scaled(value, 1 / s.scale)))
 
     def get(self) -> Any:
         """Current value, or UNSET when the widget is empty (= default)."""
@@ -146,12 +157,12 @@ class FieldWidget:
         if txt == "":
             return UNSET
         if s.kind == "float":
-            return float(txt) if txt.lower() not in ("null", "none") else None
+            return _scaled(float(txt), s.scale) if txt.lower() not in ("null", "none") else None
         if s.kind == "int":
             return int(float(txt)) if txt.lower() not in ("null", "none") else None
         if s.kind == "str":
             return None if txt.lower() == "null" else txt
-        return yaml.safe_load(txt)
+        return _scaled(yaml.safe_load(txt), s.scale)
 
     def value_or_error(self):
         try:

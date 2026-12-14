@@ -133,6 +133,11 @@ def _config_for(tools, TB, path, out_path, partial):
                 cfg[sec][k] = v
     cfg["input"]["path"] = path
     cfg["output"]["path"] = out_path
+    # HDF5 like TomoCuPy: uncompressed unless the user chose a codec on the Output tab. Blosc/zstd HDF5 needs the
+    # hdf5plugin filters in every reader (ImageJ, other tools), and float16 volumes compress only ~1.1x
+    if str(cfg["output"].get("format", "")).lower() in ("hdf5", "h5") and \
+            "compression" not in (partial.get("output") or {}):
+        cfg["output"]["compression"] = "none"
     return cfg
 
 

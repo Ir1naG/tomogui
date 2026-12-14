@@ -145,7 +145,7 @@ def test_tabs_generated_from_schema(app):
     ph.combo.setCurrentIndex(ph.combo.findData("paganin"))
     assert {"distance", "energy", "delta_beta"} <= set(ph.params)
     assert ph.params["energy"].spec.unit == "keV"
-    assert ph.params["distance"].spec.unit == "m"
+    assert ph.params["distance"].spec.unit == "mm"         # shown in mm, stored in m
     assert ph.params["delta_beta"].spec.required
     # algorithm: choices from the schema; switching rebuilds the parameters
     algos = TB.section_props("reconstruction")["algorithm"]["enum"]
@@ -183,7 +183,7 @@ def _set_some(p):
     ph = p.methods["preprocessing.phase_retrieval"]
     ph.combo.setCurrentIndex(ph.combo.findData("paganin"))
     ph.params["energy"].widget.setText("25")
-    ph.params["distance"].widget.setText("0.15")
+    ph.params["distance"].widget.setText("150")            # mm
     ph.params["delta_beta"].widget.setText("200")
     p.algorithm.params["filter"].set("hann")
     p.algorithm.params["cutoff"].widget.setText("0.8")
@@ -303,3 +303,19 @@ def test_gui_mode_switch_keeps_tomocupy_commands(app, synth, tmp_path):
     g.recon_backend_box.setCurrentText("tomocupy")
     assert vis() == tomocupy_tabs
     assert g._try_cmd_from_gui(synth, 49.0) == cmd_tc
+
+
+def test_phase_units_shown_in_mm_and_um(app):
+    """Paganin distance is typed in mm and pixel size in µm (beamline units), stored in metres."""
+    from tomogui import tomograd_backend as TB
+    from tomogui.tomograd_tabs import FieldWidget
+    d = TB.describe("phase_retrieval", "paganin")
+    ps = {p["name"]: p for p in d["params"]}
+    dist = FieldWidget(TB.field_from_param(ps["distance"]))
+    pix = FieldWidget(TB.field_from_param(ps["pixel_size"]))
+    assert dist.spec.unit == "mm" and pix.spec.unit == "µm"
+    dist.widget.setText("3500")
+    pix.widget.setText("0.65")
+    assert abs(dist.get() - 3.5) < 1e-12 and abs(pix.get() - 0.65e-6) < 1e-18
+    dist.set(0.2)
+    assert dist.widget.text() in ("200", "200.0")
