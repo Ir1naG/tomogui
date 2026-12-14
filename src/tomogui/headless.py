@@ -725,9 +725,10 @@ def _projection_objects(proj_file: str, index: int = 0, k: float = 6.0,
     # can eat the faint edge of a particle; grow each object up and down in
     # its own columns while the signal stays above a lower threshold.
     low = r > max(k / 2 * noise, 0.08 * peak)
-    boxes, ids = [], []
+    boxes, ids, edge = [], [], []
     for i in np.flatnonzero(sizes >= max(100, 0.002 * sizes.max())):
         (z0, z1), (c0, c1) = (objs[i][0].start, objs[i][0].stop), (objs[i][1].start, objs[i][1].stop)
+        touches_top_bottom = z0 == 0 or z1 >= ny
         if z1 - z0 > 0.8 * ny and c1 - c0 < 0.08 * nx:   # tall thin holder residue
             continue
         if i != biggest and (c0 == 0 or c1 >= nx):      # holder entering from the side
@@ -739,10 +740,11 @@ def _projection_objects(proj_file: str, index: int = 0, k: float = 6.0,
             z1 += 1
         boxes.append((z0, z1, c0, c1))
         ids.append(i + 1)
+        edge.append(touches_top_bottom)
     if not boxes:
         return None
     return {"r": r, "lab": lab, "ids": ids, "boxes": boxes, "block": block,
-            "n_rows": n_rows}
+            "n_rows": n_rows, "edge": edge}
 
 
 def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
@@ -776,12 +778,16 @@ def nsino_from_projections(proj_file: str, k: float = 6.0, block: int = 4) -> fl
             i90 = int(np.argmin(np.abs((theta - theta[0]) - 90.0)))
         else:
             i90 = nproj // 2      # 0-180 degree scan without theta
+    views = [o for o in (_projection_objects(proj_file, idx, k, block)
+                         for idx in sorted({0, i90})) if o is not None]
+    # Objects cut by the top / bottom of the image (frames, holders, dark
+    # corners) do not place the Try slice when either view has anything
+    # else: a strong corner in one view would otherwise outweigh the sample.
+    any_inner = any(not e for o in views for e in o["edge"])
     profile, n_rows = None, None
-    for idx in sorted({0, i90}):
-        o = _projection_objects(proj_file, idx, k, block)
-        if o is None:
-            continue
-        kept = np.isin(o["lab"], o["ids"])
+    for o in views:
+        use = [i for i, e in zip(o["ids"], o["edge"]) if not (e and any_inner)]
+        kept = np.isin(o["lab"], use)
         prof = np.where(kept, np.clip(o["r"], 0, None), 0).sum(axis=1)
         profile = prof if profile is None else profile + prof
         n_rows = o["n_rows"]
