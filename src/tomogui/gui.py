@@ -3612,7 +3612,7 @@ class TomoGUI(QWidget):
 
     # ===== tomograd-native mode =====
     _TOMOCUPY_TABS = ("Reconstruction", "Hardening", "Phase", "Rings", "Geometry",
-                      "Data", "Performance", "Advanced Config")
+                      "Data", "Performance", "Advanced Config", "AI COR")
 
     def _build_tomograd_tabs(self):
         """Add the tomograd tabs (hidden unless backend = tomograd). They are
@@ -5858,6 +5858,12 @@ class TomoGUI(QWidget):
                   f'<span style="color:red;">View Try: no try_center '
                     f'dir for {base} \u2014 expected {try_dir}. Run a Try '
                     f'reconstruction on this file first.</span>'
+                )
+            elif os.path.isdir(os.path.join(try_dir, ".tomograd_sweep")):
+                self.log_output.append(
+                  f'<span style="color:orange;">View Try: the tomograd Try for {base} is still '
+                    f'running (slices are written when the centre sweep finishes); '
+                    f'click View Try again when the log says "try done".</span>'
                 )
             else:
                 self.log_output.append(
