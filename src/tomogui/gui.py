@@ -976,6 +976,10 @@ class TomoGUI(QWidget):
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setStyleSheet("QTextEdit { font-size: 11pt; }")
+        # Messages carry fixed colours; swap them for ones readable on the
+        # current theme's background as each line is added.
+        _raw_append = self.log_output.append
+        self.log_output.append = lambda text, _a=_raw_append: _a(self._log_colors(text))
         self.log_output.append("Start tomoGUI")
         self.claude = ClaudePanel(
             self._claude_context,
@@ -9994,6 +9998,38 @@ class TomoGUI(QWidget):
     def _toggle_theme(self):
         """Toggle between bright and dark themes"""
         self.theme_manager.toggle_theme()
+
+    _LOG_COLORS = {
+        # colour in the code: (light theme, dark theme)
+        "red": ("#c62828", "#ff6b6b"),
+        "orange": ("#e65100", "#ffb74d"),
+        "darkorange": ("#e65100", "#ffb74d"),
+        "#b26a00": ("#b26a00", "#ffb74d"),
+        "green": ("#1b5e20", "#69f0ae"),
+        "#2e7d32": ("#1b5e20", "#69f0ae"),
+        "#27ae60": ("#1b5e20", "#69f0ae"),
+        "blue": ("#0d47a1", "#64b5f6"),
+        "#1a8cff": ("#0d47a1", "#64b5f6"),
+        "#00796b": ("#004d40", "#4db6ac"),
+        "#00838f": ("#006064", "#4dd0e1"),
+        "#6a1b9a": ("#4a148c", "#ce93d8"),
+        "#6c3483": ("#4a148c", "#ce93d8"),
+        "#8e44ad": ("#4a148c", "#ce93d8"),
+        "magenta": ("#880e4f", "#ff80ab"),
+    }
+    _LOG_COLOR_RE = __import__("re").compile(r'color:\s*([#\w]+)\s*;')
+
+    def _log_colors(self, text):
+        if not isinstance(text, str) or "color:" not in text:
+            return text
+        try:
+            dark = self.theme_manager.get_current_theme() == "dark"
+        except Exception:
+            dark = False
+        def sub(m):
+            pair = self._LOG_COLORS.get(m.group(1).lower())
+            return f"color:{pair[1] if dark else pair[0]};" if pair else m.group(0)
+        return self._LOG_COLOR_RE.sub(sub, text)
 
     def _on_theme_changed(self, theme_name):
         """Callback when theme changes - update UI elements"""
