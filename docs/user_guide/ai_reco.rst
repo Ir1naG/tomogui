@@ -148,6 +148,10 @@ per GPU slot, the next file dispatched when a slot frees. The number of
 slots is the **GPUs** box in the Batch controls. Unticking **Infer** makes
 Phase C use whatever CORs are already in the table.
 
+Batch AI Reco does not start while another batch is running: each phase
+waits for its own queue, and jobs added to a queue that is already running
+would be read before they ran. Wait for the batch to finish, or Stop it.
+
 .. figure:: /_static/screenshots/batch_ai_phase_b.png
    :alt: Batch AI Phase B
    :align: center

@@ -115,12 +115,16 @@ with the first flat and dark, the sample is detected in each the same way as
 for Auto rows (holders entering from the side and faint material ignored),
 the sample signal is summed per row over both views, and the row with the
 most sample is passed as ``--nsino``. The AI COR search uses that slice too.
+Objects cut by the top or bottom of the image (frames, holders, dark
+corners) are ignored when either view also shows something away from those
+edges; they are used only when nothing else is found.
 
 - Takes about a second per file (cached afterwards).
 - A ``--nsino`` ticked on the Reconstruction tab is respected, as is the
   one CamRot sets.
 - If no isolated sample is found (e.g. it fills the field), the default
   ``--nsino 0.5`` is kept.
+- With **Enable config** ticked, the config file's values are kept.
 - The value used is logged as ``Auto nsino: <file> → --nsino <value>``.
 
 .. _auto-rows:
@@ -147,6 +151,10 @@ columns so faint edges are not cut. The full reconstruction then runs with
   height keeps every row.
 - Rows set by hand (``--start-row`` / ``--end-row`` on the Performance tab)
   are respected; if detection fails, every row is reconstructed.
+- Skipped (all rows reconstructed) when a lamino angle or a projection
+  rotation angle is set: the rows come from the 0-degree view, and in those
+  geometries the sample covers other rows at other angles. Also skipped when
+  **Enable config** is ticked, so the config file's values are kept.
 - TomoGUI computes the rows itself before launching the job and logs them
   as ``Auto rows: <file> → rows <start>-<end>``; nothing extra is needed on
   remote batch machines.
@@ -204,12 +212,16 @@ Cropping
      over the original. ``/exchange/data`` gains ``crop_offset_zyx``
      (offset into the uncropped volume, cumulative over repeated crops)
      and ``original_shape_zyx``. Needs free space for the cropped copy.
-   - **tiff** — slices outside the z range are deleted, the rest are
-     rewritten cropped (file names keep their slice numbers), and
-     ``crop.json`` records the offset.
+   - **tiff** — every kept slice is first written cropped to a temporary
+     file; only when all are written (and ``crop.json`` with the offset)
+     are they moved over the originals and the slices outside the z range
+     deleted. A failure (e.g. disk full) removes the temporaries and leaves
+     the volume as it was. File names keep their slice numbers.
 
    ``h5links`` / ``h5sino`` (virtual datasets) and ``zarr`` are not
-   supported. Auto Crop refuses to run while reconstructions are running.
+   supported. Auto Crop refuses to run while reconstructions are running,
+   and **Crop** checks again, in case one was started during the review.
+   If only specks are detected, the file is left as it is.
 
 .. warning::
 
