@@ -35,10 +35,13 @@ Anything the CLI doesn't cover directly can be reached by importing
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
 from pathlib import Path
+
+import numpy as np
 
 from . import headless as H
 
@@ -70,6 +73,7 @@ def _make_session(args, model_required: bool = False) -> H.Session:
         ai_search_method=getattr(args, "ai_search_method", "fine"),
         gpu=getattr(args, "gpu", None),
         extra_args=_parse_extras(getattr(args, "extra", None)),
+        min_score=getattr(args, "min_score", 0.0),
     )
 
 
@@ -528,9 +532,136 @@ def _add_ai_args(p):
                         "--bin-infer-model-path. Required with "
                         "--ai-search-method full; a different architecture "
                         "from --model")
+    p.add_argument("--min-score", type=float, default=0.0,
+                   help="Optional: AI results with a lower final score are "
+                        "reported as uncertain and not saved (default 0 = off)")
     p.add_argument("--ai-search-method", choices=["fine", "full"],
                    default="fine",
                    help="tomocupy --ai-search-method (default: fine)")
+
+
+def _crop_targets(targets: list[str]) -> list[str]:
+    """Resolve CLI targets to full-reconstruction paths: a full-recon .h5 or
+    TIFF directory is used as is; a projection .h5 resolves to its full
+    reconstruction in ``<data folder>_rec``; a folder of projection files
+    expands to every file that has one."""
+    out = []
+    for t in targets:
+        t = os.path.abspath(t)
+        if os.path.isdir(t) and not H._recon_tiffs(t):
+            projs = sorted(p for p in glob.glob(os.path.join(t, "*.h5"))
+                           if not p.endswith("_rec.h5"))
+        elif os.path.isdir(t) or t.endswith("_rec.h5"):
+            out.append(t)
+            continue
+        else:
+            projs = [t]
+        for p in projs:
+            info = H.resolve_full_recon(os.path.dirname(p), p)
+            if info["kind"] == "h5":
+                out.append(info["h5_path"])
+            elif info["kind"] == "tiff":
+                out.append(os.path.dirname(info["tiff_files"][0]))
+            elif len(projs) == 1:
+                print(f"no full reconstruction for {p}", file=sys.stderr)
+    return out
+
+
+def cmd_crop(args) -> int:
+    recons = _crop_targets(args.targets)
+    if not recons:
+        _die("nothing to crop")
+    rows, rc = [], 0
+    for r in recons:
+        try:
+            smp = H.sample_recon_volume(r)
+        except Exception as e:
+            print(f"{r}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        res = H.crop_box_from_sample(smp, args.threshold, args.margin)
+        nbytes = int(np.prod(res["shape"])) * np.dtype(smp["info"]["dtype"]).itemsize
+        noop = H.crop_is_noop(res["box"], res["shape"])
+        if res.get("empty"):
+            print(f"{os.path.basename(r.rstrip('/'))}: volume is empty (all zeros)")
+        row = {"recon": r, "shape": list(res["shape"]), "empty": res.get("empty", False),
+               "box": {a: list(v) for a, v in res["box"].items()},
+               "keep": round(res["keep"], 4),
+               "frees_gb": 0.0 if noop else round(nbytes * (1 - res["keep"]) / 1e9, 2)}
+        if args.png:
+            os.makedirs(args.png, exist_ok=True)
+            row["png"] = H.save_crop_preview_png(
+                res, smp, os.path.join(args.png, os.path.basename(r.rstrip("/")) + "_crop.png"))
+        if not args.json:
+            b = res["box"]
+            print(f"{os.path.basename(r.rstrip('/'))}: keep z {b['z'][0]}-{b['z'][1]} "
+                  f"y {b['y'][0]}-{b['y'][1]} x {b['x'][0]}-{b['x'][1]} "
+                  f"({res['keep'] * 100:.0f} %, frees {row['frees_gb']} GB)")
+        if not args.dry_run and not noop:
+            if not args.yes:
+                ans = input(f"  crop {r} in place? [y/N] ").strip().lower()
+                if ans != "y":
+                    row["cropped"] = False
+                    rows.append(row)
+                    continue
+            try:
+                row["new_shape"] = list(H.apply_crop(r, res["box"]))
+                row["cropped"] = True
+            except Exception as e:
+                print(f"{r}: crop failed: {e}", file=sys.stderr)
+                row["cropped"] = False
+                rc = 1
+        rows.append(row)
+    if args.json:
+        _emit(rows, as_json=True)
+    return rc
+
+
+def cmd_autorows(args) -> int:
+    cmd = list(args.tomocupy)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd or os.path.basename(cmd[0]) != "tomocupy":
+        _die("expected a tomocupy command after --")
+    if H._cmd_get(cmd, "--reconstruction-type") != "full":
+        return __import__("subprocess").run(cmd).returncode   # only full recons are trimmed
+    return H.run_autorows(cmd, margin=args.margin, dry_run=args.dry_run)
+
+
+def cmd_register(args) -> int:
+    rc = 0
+    for f in args.files:
+        if not os.path.isfile(f):
+            print(f"{f}: not found", file=sys.stderr)
+            rc = 1
+            continue
+        log = (lambda m: print(f"  {m}")) if args.method == "reprojection" else None
+        if args.dry_run:
+            if args.method == "reprojection":
+                r = H.measure_shifts_reprojection(f, rotation_axis=args.cor, gpu=args.gpu, log=log)
+            else:
+                r = H.measure_projection_shifts(f)
+            r["out_file"] = None
+        else:
+            r = H.register_projections(f, out_file=args.out, min_shift=args.min_shift,
+                                       force=args.force, method=args.method,
+                                       rotation_axis=args.cor, gpu=args.gpu, log=log)
+        msg = (f"{os.path.basename(f)}: vertical rms {r['rms_dz']:.2f} px (max {r['max_dz']:.1f}), "
+               f"horizontal rms {r['rms_dx']:.2f} px (max {r['max_dx']:.1f})")
+        if not r["reliable"]:
+            msg += "; NOT reliable: " + "; ".join(r["reasons"])
+            rc = rc or 3
+        msg += f" -> {r['out_file']}" if r["out_file"] else "; nothing written"
+        print(msg)
+        if args.shifts:
+            import json as _json
+            with open(args.shifts if len(args.files) == 1 else
+                      f"{os.path.splitext(args.shifts)[0]}_{os.path.splitext(os.path.basename(f))[0]}.json",
+                      "w") as fh:
+                _json.dump({"theta": r["theta"].tolist(), "dx": r["dx"].tolist(),
+                            "dz": r["dz"].tolist(), "reliable": r["reliable"],
+                            "reasons": r["reasons"]}, fh)
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -680,6 +811,67 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.add_argument("--quiet", action="store_true")
     s.set_defaults(func=cmd_view)
+
+    # crop
+    s = sub.add_parser(
+        "crop",
+        help="Crop the empty volume around the sample in full reconstructions "
+             "(in place)")
+    s.add_argument("targets", nargs="+",
+                   help="Full-recon .h5 / TIFF dir, projection .h5 (uses its "
+                        "full recon), or a data folder")
+    s.add_argument("--threshold", type=float, default=0.45,
+                   help="Density threshold as a fraction of the dense material "
+                        "(default 0.45; higher leaves out holders/glue, lower "
+                        "keeps fainter material)")
+    s.add_argument("--margin", type=int, default=32,
+                   help="Voxels kept around the sample (default 32)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="Only report the crop boxes")
+    s.add_argument("--yes", action="store_true",
+                   help="Crop without asking for each file")
+    s.add_argument("--png", metavar="DIR",
+                   help="Save a preview PNG of each box to DIR")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_crop)
+
+    # autorows
+    s = sub.add_parser(
+        "autorows",
+        help="Run a full tomocupy reconstruction on the sample rows only "
+             "(found from the first projection, then --start-row/--end-row)",
+        description="Usage: tomogui-cli autorows [options] -- tomocupy recon "
+                    "--reconstruction-type full --file-name F --rotation-axis C ...")
+    s.add_argument("--margin", type=int, default=64,
+                   help="Rows kept above and below the sample (default 64)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="Report the rows, don't reconstruct")
+    s.add_argument("tomocupy", nargs=argparse.REMAINDER,
+                   help="-- followed by the full tomocupy command")
+    s.set_defaults(func=cmd_autorows)
+
+    # register
+    s = sub.add_parser(
+        "register",
+        help="Correct sample motion: write <name>_aligned.h5 with shifted projections",
+        description="Measure per-projection sample motion (vertical: row profiles; "
+                    "horizontal: centre of mass vs. sinusoid) and write a corrected "
+                    "copy next to the raw file. The raw file is not changed.")
+    s.add_argument("files", nargs="+", help="raw projection .h5 files")
+    s.add_argument("--out", default=None, help="output file (single input only)")
+    s.add_argument("--min-shift", type=float, default=0.5,
+                   help="write only if some shift reaches this many px (default 0.5)")
+    s.add_argument("--force", action="store_true",
+                   help="write even when the measurement is flagged not reliable")
+    s.add_argument("--dry-run", action="store_true", help="measure only, write nothing")
+    s.add_argument("--shifts", default=None, help="also save the shifts as JSON")
+    s.add_argument("--method", choices=["fast", "reprojection"], default="fast",
+                   help="fast: row profiles + centre of mass (sample inside the field); "
+                        "reprojection: projection matching on the GPU (any sample)")
+    s.add_argument("--cor", type=float, default=None,
+                   help="rotation axis in pixels (reprojection; default mid-width)")
+    s.add_argument("--gpu", type=int, default=0, help="GPU for reprojection (default 0)")
+    s.set_defaults(func=cmd_register)
 
     # tomolog
     s = sub.add_parser("tomolog", help="Upload a reconstruction to tomolog")

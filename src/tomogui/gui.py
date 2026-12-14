@@ -1,4 +1,4 @@
-import os, glob, json, shutil, time
+import os, sys, glob, json, shutil, time, html
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -53,6 +53,10 @@ if VISPY_AVAILABLE:
     if _is_ssh and not _has_vgl:
         print("SSH X11 forwarding detected: switching to pyqtgraph renderer (VisPy/OpenGL unavailable)")
         VISPY_AVAILABLE = False
+    # Qt's vnc / offscreen / webgl platforms give no OpenGL context either.
+    elif os.environ.get('QT_QPA_PLATFORM', 'xcb').split(':')[0] in ('vnc', 'offscreen', 'webgl', 'minimal'):
+        print("Non-X11 Qt platform: using the pyqtgraph renderer")
+        VISPY_AVAILABLE = False
 
 # PyQtGraph: pure-software renderer that works over SSH X11 forwarding
 try:
@@ -67,7 +71,11 @@ from .theme_manager import ThemeManager
 from .chatbot import ChatBotDialog
 from .hdf5_viewer import HDF5ImageDividerDialog
 from .batch_progress_window import ProgressWindow, JobQueueWindow
-from .headless import detect_blocked_views, format_blocked_views
+from .headless import (detect_blocked_views, format_blocked_views,
+                       sample_recon_volume, crop_box_from_sample, crop_is_noop,
+                       apply_crop, nsino_from_projections,
+                       rows_from_projection, register_projections,
+                       aligned_path_of, ALIGN_SUFFIX)
 from .claude_panel import ClaudePanel
 
 
@@ -252,6 +260,82 @@ class BlockedViewsWorker(QThread):
                 self.file_failed.emit(path, str(e))
 
 
+class CropWorker(QThread):
+    """Auto-crop off the GUI thread. ``mode='detect'`` samples each volume
+    (about 100 slices); ``mode='apply'`` rewrites each volume cropped."""
+    detected = pyqtSignal(str, str, dict)      # proj_file, recon_path, sample
+    cropped = pyqtSignal(str, str, tuple)      # proj_file, recon_path, new shape
+    progress = pyqtSignal(str, int, int)       # recon_path, done, total
+    failed = pyqtSignal(str, str)              # recon_path, message
+    skipped = pyqtSignal(str, str, str)        # proj_file, recon_path, reason
+
+    def __init__(self, mode, jobs, parent=None, thr=0.45, margin=32):
+        super().__init__(parent)
+        self.mode = mode
+        # detect: [(proj, recon)]; apply: [(proj, recon, box)];
+        # auto: [(proj, recon)] — detect, box with thr / margin, crop.
+        self.jobs = jobs
+        self.thr, self.margin = thr, margin
+
+    def run(self):
+        for job in self.jobs:
+            proj, recon = job[0], job[1]
+            try:
+                if self.mode == "detect":
+                    self.detected.emit(proj, recon, sample_recon_volume(recon))
+                elif self.mode == "auto":
+                    smp = sample_recon_volume(recon)
+                    res = crop_box_from_sample(smp, self.thr, self.margin)
+                    if res.get("empty"):
+                        self.skipped.emit(proj, recon, "volume is empty")
+                    elif crop_is_noop(res["box"], smp["shape"]):
+                        self.skipped.emit(proj, recon, "nothing to crop")
+                    else:
+                        self.cropped.emit(proj, recon, apply_crop(recon, res["box"], None))
+                else:
+                    last = [-1]
+
+                    def _prog(done, total, _r=recon):
+                        pct = int(100 * done / max(1, total))
+                        if pct != last[0]:
+                            last[0] = pct
+                            self.progress.emit(_r, done, total)
+                    self.cropped.emit(proj, recon, apply_crop(recon, job[2], _prog))
+            except Exception as e:
+                self.failed.emit(recon, str(e))
+
+
+class RegisterWorker(QThread):
+    """Projection registration off the GUI thread, one file after another."""
+    progress = pyqtSignal(str, str, int, int)   # proj, stage, done, total
+    done = pyqtSignal(str, dict)                # proj, result
+    failed = pyqtSignal(str, str)               # proj, message
+    message = pyqtSignal(str, str)              # proj, text
+
+    def __init__(self, files, parent=None, force=False, method="fast", cors=None, gpu=0):
+        super().__init__(parent)
+        self.files, self.force, self._stop = files, force, False
+        self.method, self.cors, self.gpu = method, cors or {}, gpu
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        for proj in self.files:
+            if self._stop:
+                break
+            try:
+                r = register_projections(
+                    proj, force=self.force, method=self.method,
+                    rotation_axis=self.cors.get(proj), gpu=self.gpu,
+                    progress=lambda st, a, b, _p=proj: self.progress.emit(_p, st, a, b),
+                    stop=lambda: self._stop,
+                    log=lambda m, _p=proj: self.message.emit(_p, m))
+                self.done.emit(proj, r)
+            except Exception as e:
+                self.failed.emit(proj, str(e))
+
+
 class TomoGUI(QWidget):
     def __init__(self):
         super().__init__()
@@ -303,6 +387,14 @@ class TomoGUI(QWidget):
         self._blocked_views = {}  # normpath(h5) -> tomocupy --blocked-views value
         self._blocked_last_auto = None  # last value auto-filled into the Geometry field
         self._blocked_worker = None
+        self._crop_worker = None
+        self._register_worker = None
+        self._auto_crop_pending = []     # [(proj, recon)] waiting for the auto-crop worker
+        self._auto_crop_worker = None
+        self._infer_ok = set()   # files whose batch AI job exited 0 this run
+        self._crop_entries = []
+        self._crop_review = None   # crop review state while the bar is shown
+        self._crop_drawing = False
         self._batch_active = False      # while True, per-scan param load/save is suppressed
         self._sync_watcher = None       # SyncWatcher thread
         self._sync_queue = []
@@ -446,6 +538,19 @@ class TomoGUI(QWidget):
                               "Model paths are configured on the AI COR tab.")
         try_ai_btn.clicked.connect(self.try_ai_reconstruction)
         single_ops.addWidget(try_ai_btn)
+        self.auto_nsino_box = QCheckBox("Auto nsino")
+        self.auto_nsino_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_nsino_box.setChecked(True)   # on by default
+        self.auto_nsino_box.setToolTip(
+            "Put the Try slice where the sample is: before every try "
+            "reconstruction (Try, AI Reco, Batch Try, Batch AI) the "
+            "projections at 0 and 90 degrees are read (flat/dark "
+            "normalised), the row with the most sample is found (holders and "
+            "faint material ignored) and passed as --nsino. Takes about a "
+            "second. A --nsino ticked on the Reconstruction tab is respected; "
+            "if no sample is found the default (0.5) is kept."
+        )
+        single_ops.addWidget(self.auto_nsino_box)
         single_ops.addStretch(1)
         clear_log_btn = QPushButton(" Clear Log ")
         clear_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -503,6 +608,28 @@ class TomoGUI(QWidget):
         self.view_btn.setEnabled(True)
         self.view_btn.clicked.connect(self.view_full_reconstruction)
         single_full_ops.addWidget(self.view_btn)
+        self.auto_rows_box = QCheckBox("Auto rows")
+        self.auto_rows_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_rows_box.setToolTip(
+            "Reconstruct only the rows that contain the sample. Before every "
+            "full reconstruction (Full, AI Reco, Batch Full, Batch AI) the "
+            "first projection (flat/dark normalised) is read to find the "
+            "sample's top and bottom, and the full reconstruction gets "
+            "--start-row / --end-row. Takes a couple of seconds; a sample "
+            "that fills the height keeps every row. Rows set by hand on the "
+            "Performance tab are respected."
+        )
+        single_full_ops.addWidget(self.auto_rows_box)
+        self.auto_crop_box = QCheckBox("Auto crop")
+        self.auto_crop_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_crop_box.setToolTip(
+            "Crop every full reconstruction to the sample as soon as it "
+            "finishes (Full, AI Reco, Batch Full, Batch AI), without the "
+            "review step of the Auto Crop button. Uses the thr / margin of the "
+            "crop bar (default 0.45 / 32 px). Volumes with nothing to crop "
+            "are left as they are. Voxels outside the box are deleted."
+        )
+        single_full_ops.addWidget(self.auto_crop_box)
         single_full_ops.addStretch(1)
         save_log_btn = QPushButton(" Save Log ")
         save_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -789,6 +916,37 @@ class TomoGUI(QWidget):
             "is below this fraction of the median projection sum is excluded."
         )
         batch_ops.addWidget(self.blocked_thr)
+        self.crop_btn = QPushButton("Auto Crop")
+        self.crop_btn.setStyleSheet("QPushButton { font-size: 10.5pt; color: #2e7d32; }")
+        self.crop_btn.setToolTip(
+            "Find the sample in the full reconstruction of the checked files "
+            "(or the highlighted one) and crop away the empty volume around "
+            "it. The crop box is shown on the viewer (Top / Front / Side "
+            "planes) for review; files are rewritten only after you confirm."
+        )
+        self.crop_btn.clicked.connect(self._auto_crop)
+        batch_ops.addWidget(self.crop_btn)
+        self.register_btn = QPushButton("Register")
+        self.register_btn.setStyleSheet("QPushButton { font-size: 10.5pt; color: #6a1b9a; }")
+        self.register_btn.setToolTip(
+            "Correct sample motion in the projections of the checked files (or "
+            "the highlighted one). Vertical motion: row profiles matched across "
+            "angles; horizontal: centre of mass against its sinusoid. Writes "
+            "<name>_aligned.h5 next to the raw file (raw untouched, same size), "
+            "which is added to the table for reconstruction. Needs the sample "
+            "inside the field of view; otherwise nothing is written. Click "
+            "again while running to stop.")
+        self.register_btn.clicked.connect(self._register_projections)
+        batch_ops.addWidget(self.register_btn)
+        self.register_method = QComboBox()
+        self.register_method.addItems(["fast", "reprojection"])
+        self.register_method.setToolTip(
+            "fast: row profiles + centre of mass; seconds to minutes, needs the "
+            "sample inside the field of view.\n"
+            "reprojection: reconstruct, re-project, match each projection to its "
+            "re-projection, repeat (GPU of the Full GPU box). Minutes per scan; "
+            "works when the sample fills the field of view. Uses each row's COR.")
+        batch_ops.addWidget(self.register_method)
         batch_ops.addWidget(QLabel("max Δ:"))
         self.cor_outlier_max = QDoubleSpinBox()
         self.cor_outlier_max.setRange(1.0, 1000.0)
@@ -831,6 +989,10 @@ class TomoGUI(QWidget):
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setStyleSheet("QTextEdit { font-size: 11pt; }")
+        # Messages carry fixed colours; swap them for ones readable on the
+        # current theme's background as each line is added.
+        _raw_append = self.log_output.append
+        self.log_output.append = lambda text, _a=_raw_append: _a(self._log_colors(text))
         self.log_output.append("Start tomoGUI")
         self.claude = ClaudePanel(
             self._claude_context,
@@ -839,6 +1001,13 @@ class TomoGUI(QWidget):
         self.log_tabs = QTabWidget()
         self.log_tabs.addTab(self.log_output, "Log")
         self.log_tabs.addTab(self.claude.view, "Claude")
+        self.log_all_box = QCheckBox("All output")
+        self.log_all_box.setToolTip(
+            "Show every line tomocupy prints, including its settings list and "
+            "the lines normally filtered out")
+        self.log_tabs.setCornerWidget(self.log_all_box, Qt.TopRightCorner)
+        # Long batches print a lot: keep the newest lines so the log stays fast.
+        self.log_output.document().setMaximumBlockCount(50000)
         self.log_tabs.setMinimumHeight(80)
         self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
@@ -1114,7 +1283,7 @@ class TomoGUI(QWidget):
         self.scalebar_length_label = QLabel("—")
         self.scalebar_length_label.setMinimumWidth(55)
         self.scalebar_length_label.setStyleSheet(
-            "font-size: 11pt; color: #888;"
+            "font-size: 11pt;"
         )
         self.scalebar_length_label.setToolTip("Current scale-bar length")
         toolbar_row.addWidget(self.scalebar_length_label)
@@ -1135,6 +1304,8 @@ class TomoGUI(QWidget):
 
         toolbar_row.addStretch(1)
         right_layout.addLayout(toolbar_row)
+        self._crop_bar = self._build_crop_bar()
+        right_layout.addWidget(self._crop_bar)
         self.canvas_widget.installEventFilter(self)
 
         canvas_slider_frame = QVBoxLayout()
@@ -1168,7 +1339,7 @@ class TomoGUI(QWidget):
 
         self.filename_label = QLabel("")
         self.filename_label.setStyleSheet(
-            "font-size: 9pt; color: #aaa; padding: 0px;"
+            "font-size: 9pt; padding: 0px;"
         )
         self.filename_label.setFixedHeight(14)
         self.filename_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1518,6 +1689,8 @@ class TomoGUI(QWidget):
         strip_flags.update(f for f in tab_flags if f.startswith("--"))
         for flag in strip_flags:
             cmd = self._strip_flag(cmd, flag)
+        # ai_flags already carries --ai-search-method; don't repeat the tab's
+        tab_flags = self._strip_flag(tab_flags, "--ai-search-method")
         cmd = cmd + ai_flags + tab_flags
         # Under recon_steps every stage of a FULL search (level 1, level 2,
         # fine) otherwise re-reads and re-preprocesses the whole dataset —
@@ -1529,7 +1702,46 @@ class TomoGUI(QWidget):
         if (ai_search_method == "full" and self._cmd_subcommand(cmd) == "recon_steps"
                 and cache_flag not in cmd):
             cmd.append(cache_flag)
+        # FULL searches the whole detector width around the seed. Seeding at
+        # the detector centre keeps every candidate on the detector, and a
+        # previous (possibly wrong) COR can never steer the new search.
+        if ai_search_method == "full":
+            centre = self._detector_centre(self._cmd_value(cmd, "--file-name"))
+            if centre is not None:
+                cmd = self._strip_flag(cmd, "--rotation-axis") + ["--rotation-axis", f"{centre:g}"]
+        # Scores for the quality gate (test_results.json in the try folder).
+        if "--save-test-results" not in cmd:
+            cmd.append("--save-test-results")
         return cmd
+
+    @staticmethod
+    def _detector_centre(proj_file):
+        """Half the projection width of ``proj_file`` (None if unreadable)."""
+        try:
+            with h5py.File(proj_file, "r", locking=False) as f:
+                return float(f["/exchange/data"].shape[2]) / 2.0
+        except (OSError, KeyError, TypeError, IndexError):
+            return None
+
+    def _read_ai_score_from_try_dir(self, proj_file):
+        """Final AI score ('Stage 2') from the try folder's test_results.json,
+        or None when the file is missing / unreadable."""
+        data_folder = self.data_path.text().strip()
+        proj_name = os.path.splitext(os.path.basename(proj_file))[0]
+        path = os.path.join(self._recon_folder(data_folder), "try_center", proj_name,
+                            "test_results.json")
+        try:
+            with open(path) as fh:
+                return float(json.load(fh)["Stage 2"]["score"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _ai_score_ok(self, proj_file):
+        """(ok, score): False when the final AI score is below the AI COR
+        tab's minimum. A missing score (older tomocupy) is accepted."""
+        score = self._read_ai_score_from_try_dir(proj_file)
+        thr = self.ai_min_score.value() if hasattr(self, "ai_min_score") else 0.0
+        return (score is None or score >= thr), score
 
     def _cmd_subcommand(self, cmd):
         """tomocupy subcommand (recon / recon_steps) of ``cmd``, or None."""
@@ -2614,6 +2826,21 @@ class TomoGUI(QWidget):
             "below. One-level default avoids the known two-level sub-stage "
             "saturation on battery/NMC-style samples.")
         header_row.addWidget(method_combo)
+        min_lbl = QLabel("min score")
+        min_lbl.setToolTip("Quality gate for AI results.")
+        header_row.addWidget(min_lbl)
+        self.ai_min_score = QDoubleSpinBox()
+        self.ai_min_score.setRange(0.0, 1.0)
+        self.ai_min_score.setDecimals(2)
+        self.ai_min_score.setSingleStep(0.05)
+        self.ai_min_score.setValue(0.0)
+        self.ai_min_score.setToolTip(
+            "Optional quality gate: an AI COR whose final score (tomocupy's "
+            "'Stage 2' score) is below this is marked 'AI uncertain' — not "
+            "written to the table / rot_cen.json, no Full reconstruction. Off "
+            "(0) by default: on test scans correct results scored as low as "
+            "0.09, so the score does not reliably separate good from bad.")
+        header_row.addWidget(self.ai_min_score)
         header_row.addStretch(1)
         host_layout.addLayout(header_row)
         # Register directly (no include checkbox) so _gather_ai_args emits it.
@@ -2646,13 +2873,21 @@ class TomoGUI(QWidget):
         # (FULL adds the feature-aggregator layers), so loading one as the
         # other crashes tomocupy out of the coarse stage before the fine
         # stage can run.
-        #   FINE  -- fine_v2.pt shipped with the tomoguiAI conda env.
+        #   FINE  -- fine_v2.pt in the repo's AImodels folder (the models
+        #            are not package data, so a regular `pip install .` does
+        #            not copy them: fall back to the shared repo checkout,
+        #            then to the old tomoguiAI env copy).
         #   FULL  -- epoch_26.pt in TANGS's training checkpoint tree
         #            (world-readable). Point this at a newer checkpoint when
         #            one becomes authoritative.
-        _default_fine_model = ("/home/beams/USERTXM/conda/anaconda/envs/"
-                               "tomoguiAI/lib/python3.11/site-packages/"
-                               "tomogui/AImodels/fine_v2.pt")
+        _fine_candidates = [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "AImodels", "fine_v2.pt"),
+            "/home/beams/USERTXM/Software/tomogui/src/tomogui/AImodels/fine_v2.pt",
+            "/home/beams/USERTXM/conda/anaconda/envs/tomoguiAI/lib/python3.11/"
+            "site-packages/tomogui/AImodels/fine_v2.pt",
+        ]
+        _default_fine_model = next((c for c in _fine_candidates if os.path.exists(c)),
+                                   _fine_candidates[0])
         _default_full_model = ("/home/beams/TANGS/conda/tomocor_models/"
                                "2026_09_24-11_37_44-model_ViT-L-16-lr_2e-05-"
                                "b_2-j_4-p_amp/checkpoints/epoch_26.pt")
@@ -2791,11 +3026,13 @@ class TomoGUI(QWidget):
         # --infer-use-8bits / --bin-infer-use-8bits are not offered: tomocupy
         # declares them store_true with default True, so requantization is
         # always on and an unticked checkbox would not turn it off.
-        add_combo_f("--infer-binning", ["0", "1", "2", "3"], default="0",
+        add_combo_f("--infer-binning", ["0", "1", "2", "3"], default="1",
+                    include=False,
                     tip="Binning (2^n) used for the FINE AI search. tomocupy "
                         "swaps --binning for this value during the search, "
                         "so the Reconstruction tab's --binning does not "
-                        "apply here. Default 0 = full resolution.")
+                        "apply here. Default 1 (half resolution, faster); "
+                        "0 = full resolution.")
         # tomocupy's `list_of_floats` / `list_of_ints` CLI parsers want
         # bare comma-separated values — passing "[1,2,4]" is rejected with
         # `invalid list_of_floats value: '[1,2,4]'`. Placeholders & defaults
@@ -2893,10 +3130,12 @@ class TomoGUI(QWidget):
                     tip="Which cache the bin AI reads from.")
         add_spin_b("--bin-infer-seed-number", 0, 1_000_000, step=1, default=10,
                    tip="RNG seed for reproducibility (bin mode).")
-        add_combo_b("--bin-infer-binning", ["0", "1", "2", "3"], default="0",
+        add_combo_b("--bin-infer-binning", ["0", "1", "2", "3"], default="1",
+                    include=False,
                     tip="Binning (2^n) used for the coarse FULL search levels. "
                         "Like --infer-binning, it replaces --binning during "
-                        "the search. Default 0 = full resolution.")
+                        "the search. Default 1 (half resolution, faster); "
+                        "0 = full resolution.")
         add_check_b("--bin-infer-save-intermediate-data",
                     tip="Save per-slice bin predictions to range_predicts_all.npz.")
         # New in stang292/tomocupy@develop: cache the preprocessed stack so
@@ -3378,7 +3617,7 @@ class TomoGUI(QWidget):
         queue_was_running = self.batch_running
         if queue_was_running:
             self.log_output.append(
-                f'<span style="color:gray;">🔁 Refreshing table while queue is running '
+                f'<span>🔁 Refreshing table while queue is running '
                 f'({len(self.batch_running_jobs)} active, {len(self.batch_job_queue)} queued) '
                 f'— jobs continue; their table rows will be re-linked by filename.</span>'
             )
@@ -3847,7 +4086,7 @@ class TomoGUI(QWidget):
         # One summary log line so it's visible if something went wrong
         try:
             self.log_output.append(
-              f'<span style="color:#888;">series tint applied — '
+              f'<span>series tint applied — '
                 f'{n_series} series across {n_rows} rows</span>'
             )
         except Exception:
@@ -4004,7 +4243,7 @@ class TomoGUI(QWidget):
 
         if n_skipped:
             self.log_output.append(
-              f'<span style="color:#888;">auto-skipped {n_skipped} file(s) with '
+              f'<span>auto-skipped {n_skipped} file(s) with '
                 f'size &lt; {pct:g}% of their series median.</span>'
             )
 
@@ -4271,6 +4510,19 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._inject_auto_nsino(cmd)
+        cmd = self._inject_auto_rows(cmd)
+
+        # Single-file Try / Full / AI Reco / CamRot go to the machine selected
+        # in the Batch controls, set up like a batch job (conda env, GPU,
+        # HDF5 setting, ssh -tt so Stop ends the remote process).
+        machine = self._selected_machine()
+        if machine != "Local" and self._cmd_exe(cmd) == "tomocupy":
+            self.log_output.append(
+                f'<span style="color:#1a8cff;">→ running on {machine}'
+                + (f', GPU {cuda_devices}' if cuda_devices is not None else '') + '</span>')
+            cmd = self._get_batch_machine_command(cmd, machine, gpu_id=cuda_devices)
+            cuda_devices = None      # set on the remote side, not for local ssh
 
         scan_id = None
         if proj_file:
@@ -4295,7 +4547,13 @@ class TomoGUI(QWidget):
         QApplication.processEvents()
 
         p = QProcess(self)
-        p.setProcessChannelMode(QProcess.ForwardedChannels)
+        # Output goes to the GUI log (and is copied to the terminal), so it
+        # is visible in VNC / browser sessions without a terminal too.
+        p.setProcessChannelMode(QProcess.SeparateChannels)
+        p.readyReadStandardOutput.connect(
+            lambda proc=p, fn=name: self._on_process_output(proc, fn, is_error=False))
+        p.readyReadStandardError.connect(
+            lambda proc=p, fn=name: self._on_process_output(proc, fn, is_error=True))
 
         #define env with CUDA_VISIBLE_DEVICES
         env = QProcessEnvironment.systemEnvironment()
@@ -4318,7 +4576,7 @@ class TomoGUI(QWidget):
             except Exception:
                 pass
             if code != 0:
-                self.log_output.append(f'<span style="color:red;">[{name}] failed, check terminal</span>')
+                self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
             if loop is not None:
                 loop.quit()
@@ -4459,7 +4717,7 @@ class TomoGUI(QWidget):
         # cuda for tomocupy try — user-picked GPU (manual). One-shot VRAM
         # check before we spawn; refuse rather than OOM the reconstruction.
         gpu = str(self.cuda_box_try.value())
-        if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+        if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
             return
         #add check box for config, seperate from selecting parameters from GUI
         if self.use_conf_box.isChecked():
@@ -4564,17 +4822,18 @@ class TomoGUI(QWidget):
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
         try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
-        stale = os.path.join(try_dir, "center_of_rotation.txt")
-        if os.path.exists(stale):
-            try:
-                os.remove(stale)
-            except OSError:
-                pass
+        for stale in (os.path.join(try_dir, "center_of_rotation.txt"),
+                      os.path.join(try_dir, "test_results.json")):
+            if os.path.exists(stale):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
 
         recon_way = self.recon_way_box.currentText()
         gpu = str(self.cuda_box_try.value())
         # One-shot VRAM guard for the AI Reco (single-file, manual GPU).
-        if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+        if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
             return
         if self.use_conf_box.isChecked():
             self.log_output.append("You are using config file, only recon type, filename, rot axis from GUI")
@@ -4639,6 +4898,16 @@ class TomoGUI(QWidget):
                 f'center_of_rotation.txt in {try_dir}</span>'
             )
             return
+        ok, score = self._ai_score_ok(proj_file)
+        if not ok:
+            self.log_output.append(
+              f'<span style="color:red;">AI uncertain for {os.path.basename(proj_file)}: '
+              f'COR {ai_cor:.2f} has score {score:.2f} (< {self.ai_min_score.value():.2f}); '
+              f'not saved, no Full reconstruction.</span>')
+            row = self._find_row_by_filepath(proj_file)
+            if row is not None:
+                self._update_row(row=row, color='red', status=f"AI uncertain ({score:.2f})")
+            return
 
         ai_cor_str = f"{ai_cor:.2f}"
         self.cor_data[proj_file] = ai_cor_str
@@ -4654,7 +4923,8 @@ class TomoGUI(QWidget):
                 cor_widget.setText(ai_cor_str)
         self.log_output.append(
           f'<span style="color:green;">AI COR: {ai_cor_str} — saved for '
-            f'{os.path.basename(proj_file)}</span>'
+            f'{os.path.basename(proj_file)}'
+            + (f' (score {score:.2f})' if score is not None else '') + '</span>'
         )
 
         self.log_output.append('Starting full reconstruction with AI COR…')
@@ -4940,7 +5210,7 @@ class TomoGUI(QWidget):
                 vmax = avmax
             if avmin is not None and avmax is not None:
                 self.log_output.append(
-                  f'<span style="color:#888;"> auto contrast '
+                  f'<span> auto contrast '
                     f'{os.path.basename(filepath)}: min={vmin}, max={vmax}</span>'
                 )
             else:
@@ -5005,6 +5275,7 @@ class TomoGUI(QWidget):
             return
         self._blank_viewer()
         QApplication.processEvents()
+        self._wait_auto_crop(proj_file)   # never rewrite a volume being cropped
         self._release_full_h5_for_write(proj_file)
         QApplication.processEvents()
 
@@ -5023,7 +5294,7 @@ class TomoGUI(QWidget):
             cor_method = self.cor_full_method.currentText()
             gpu = str(self.cuda_full_box.value())
             # One-shot VRAM guard (single-file Full, manual GPU pick).
-            if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+            if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
                 return
             cor_value = None
             if cor_method == "manual":
@@ -5093,6 +5364,7 @@ class TomoGUI(QWidget):
                     status_row = target_row
                 self._update_row(row=status_row, color='green', status=status)
                 self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
+                self._queue_auto_crop(proj_file)
                 return True
             else:
                 self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
@@ -5120,7 +5392,7 @@ class TomoGUI(QWidget):
             file_info['checkbox'].setChecked(True)
             msg = '<span style="color:green;">Select all files in table</span>'
         if skipped_small:
-          msg += (f' <span style="color:#888;">'
+          msg += (f' <span>'
                     f'({skipped_small} small-file row(s) kept unchecked)</span>')
         self.log_output.append(msg)
 
@@ -5133,7 +5405,15 @@ class TomoGUI(QWidget):
         self.log_output.append(
             '<span style="color:green;">Unselect all files in table</span>')
 
-    def _get_batch_machine_command(self, cmd, machine):
+    def _selected_machine(self):
+        """Machine chosen in the Batch controls ('Local' if none)."""
+        box = getattr(self, "batch_machine_box", None)
+        try:
+            return (box.currentText() or "Local") if box is not None else "Local"
+        except RuntimeError:
+            return "Local"
+
+    def _get_batch_machine_command(self, cmd, machine, gpu_id=None):
         """
         Wrap command for remote execution via SSH if needed
 
@@ -5149,6 +5429,8 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._inject_auto_nsino(cmd)
+        cmd = self._inject_auto_rows(cmd)
         if machine == "Local":
             return cmd
 
@@ -5171,14 +5453,20 @@ class TomoGUI(QWidget):
         remote_cmd = " ".join([f'"{a}"' if (" " in a or "[" in a) else a
                                for a in map(str, cmd)])
 
+        # The job's GPU and the NFS-safe HDF5 setting must be set on the
+        # remote side (env vars of the local ssh process do not travel).
+        env_vars = "HDF5_USE_FILE_LOCKING=FALSE"
+        if gpu_id is not None:
+            env_vars += f" CUDA_VISIBLE_DEVICES={int(gpu_id)}"
         # Wrap command with conda activation.
-        full_cmd = f"bash -l -c 'source ~/.bashrc && conda activate {conda_env} && {remote_cmd}'"
+        full_cmd = (f"bash -l -c 'source ~/.bashrc && conda activate {conda_env} && "
+                    f"export {env_vars} && {remote_cmd}'")
 
-        # Use SSH with terminal (-t) to execute the command on the remote machine
-        # -t forces pseudo-terminal allocation for better output handling
-        ssh_cmd = ["ssh", "-t", ssh_target, full_cmd]
+        # -tt forces a remote terminal even though QProcess has none, so
+        # stopping the job (killing ssh) also ends tomocupy on the remote host.
+        ssh_cmd = ["ssh", "-tt", ssh_target, full_cmd]
 
-        self.log_output.append(f'<span style="color:gray;">SSH: {ssh_target} (env: {conda_env})</span>')
+        self.log_output.append(f'<span>SSH: {ssh_target} (env: {conda_env})</span>')
 
         return ssh_cmd
 
@@ -5569,7 +5857,7 @@ class TomoGUI(QWidget):
         self._blank_viewer()
         if was_holding:
             self.log_output.append(
-                '<span style="color:#888;">Cleared viewer before '
+                '<span>Cleared viewer before '
                 'Full recon.</span>'
             )
 
@@ -5590,6 +5878,9 @@ class TomoGUI(QWidget):
             return
 
         if not VISPY_AVAILABLE:
+            if self._crop_review is not None:
+                self.log_output.append("Drag the red crop box or its handles to change it.")
+                return
             # PyQtGraph: place a resizable RectROI on the image
             h, w = self._current_img.shape[:2]
             if self._pg_roi_item is not None:
@@ -5611,6 +5902,8 @@ class TomoGUI(QWidget):
     def _on_vispy_mouse_click(self, event):
         """Handle mouse press for ROI drawing"""
         if not self._drawing_roi:
+            if self._crop_review is not None:
+                return   # the crop box stays; use Draw to redraw it
             if self.roi_extent is not None:
                 # Click clears existing ROI
                 self._clear_roi()
@@ -5641,6 +5934,9 @@ class TomoGUI(QWidget):
         # Draw ROI rectangle with vispy
         self._draw_roi_visual()
         self.view.camera.interactive = True
+        if self._crop_review is not None:
+            self._crop_roi_edited()
+            return
 
         self.log_output.append(
             f"ROI set: x[{int(self.roi_extent[0])}:{int(self.roi_extent[1])}], "
@@ -5675,6 +5971,8 @@ class TomoGUI(QWidget):
         x0, y0 = pos.x(), pos.y()
         x1, y1 = x0 + size.x(), y0 + size.y()
         self.roi_extent = (min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
+        if self._crop_review is not None and not self._crop_drawing:
+            self._crop_roi_edited()
 
     def _pg_apply_levels(self, vmin, vmax):
         """Update display levels on the pyqtgraph ImageItem without reloading the image."""
@@ -6141,6 +6439,13 @@ class TomoGUI(QWidget):
             # isn't left showing a stale frame from another file.
             self._blank_viewer()
             return
+        if getattr(self, "_crop_review", None) is not None:
+            self._crop_exit(blank=False)   # another image replaces the crop view
+        self._display_array(img, img_path)
+
+    def _display_array(self, img, img_path=None):
+        """Put a 2-D array on the viewer (contrast, colormap, zoom kept as
+        for any other image). Used by show_image and the crop review."""
         h, w = img.shape
         self._current_img = img
         self._current_img_path = img_path
@@ -6352,7 +6657,7 @@ class TomoGUI(QWidget):
         auto_contrast = (vmin == "" and vmax == "")
         if auto_contrast:
             self.log_output.append(
-              '<span style="color:#888;">min/max blank — per-file 5–95% '
+              '<span>min/max blank — per-file 5–95% '
                 'percentile contrast will be computed from each reconstruction.</span>'
             )
         for input_fn in flist:
@@ -6373,7 +6678,7 @@ class TomoGUI(QWidget):
                 if avmin is not None and avmax is not None:
                     cmd.extend(["--min", avmin, "--max", avmax])
                     self.log_output.append(
-                      f'<span style="color:#888;"> auto contrast {os.path.basename(input_fn)}: '
+                      f'<span> auto contrast {os.path.basename(input_fn)}: '
                         f'min={avmin}, max={avmax}</span>'
                     )
                 else:
@@ -6521,7 +6826,7 @@ class TomoGUI(QWidget):
             )
             if n_skipped_small:
                 self.log_output.append(
-                  f'<span style="color:#888;"> ({n_skipped_small} small-file '
+                  f'<span> ({n_skipped_small} small-file '
                     f'row(s) kept unchecked)</span>'
                 )
 
@@ -7255,13 +7560,514 @@ class TomoGUI(QWidget):
           f'--blocked-views {value}</span>')
         if result["span"] > np.pi * 1.05:
             self.log_output.append(
-              '<span style="color:#888;">  note: tomocupy applies blocked ranges '
+              '<span>  note: tomocupy applies blocked ranges '
               'modulo 180°, so the opposite views (θ+180°) are excluded too.</span>')
 
     def _on_blocked_views_finished(self):
         self.blocked_btn.setEnabled(True)
         self._save_blocked_views()
         self._sync_blocked_views_widget(self.highlight_scan)
+
+    # ----- Auto crop of full reconstructions -----
+    def _auto_crop(self):
+        if self._crop_worker is not None and self._crop_worker.isRunning():
+            return
+        if self._auto_crop_busy():
+            QMessageBox.warning(self, "Auto Crop",
+                                "Automatic crops are still running; try again when they finish.")
+            return
+        if self.batch_running or self._running_full_file:
+            QMessageBox.warning(self, "Auto Crop",
+                                "Wait for the running reconstructions to finish.")
+            return
+        data_folder = self.data_path.text().strip()
+        projs = [fi.get('path') for fi in self.batch_file_main_list
+                 if fi['checkbox'].isChecked() and fi.get('path')]
+        if not projs and self.highlight_scan:
+            projs = [self.highlight_scan]
+        if not projs:
+            QMessageBox.warning(self, "Auto Crop", "No files selected.")
+            return
+        jobs = []
+        for proj in projs:
+            info = self._resolve_full_recon(data_folder, os.path.splitext(os.path.basename(proj))[0])
+            if info['kind'] == 'h5':
+                jobs.append((proj, info['h5_path']))
+            elif info['kind'] == 'tiff':
+                jobs.append((proj, os.path.dirname(info['tiff_files'][0])))
+            else:
+                why = ("zarr is not supported" if info['kind'] == 'zarr'
+                       else "no full reconstruction")
+                self.log_output.append(
+                    f'<span>Auto Crop: skipping '
+                    f'{os.path.basename(proj)} ({why}).</span>')
+        if not jobs:
+            return
+        self._crop_entries = []
+        self.crop_btn.setEnabled(False)
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto Crop: analysing {len(jobs)} '
+            f'reconstruction(s)…</span>')
+        w = CropWorker("detect", jobs, self)
+        w.detected.connect(lambda p, r, smp: self._crop_entries.append(
+            {"proj": p, "recon": r, "sample": smp}))
+        w.failed.connect(self._on_crop_failed)
+        w.finished.connect(self._on_crop_detect_finished)
+        self._crop_worker = w
+        w.start()
+
+    # ----- automatic crop after each Full (Auto crop box) -----
+    def _auto_crop_busy(self):
+        w = self._auto_crop_worker
+        return bool(self._auto_crop_pending) or (w is not None and w.isRunning())
+
+    def _queue_auto_crop(self, proj):
+        """With *Auto crop* ticked, crop ``proj``'s new full reconstruction
+        in the background (one at a time, no review)."""
+        box = getattr(self, "auto_crop_box", None)
+        if box is None or not box.isChecked() or not proj:
+            return
+        pn = os.path.splitext(os.path.basename(proj))[0]
+        info = self._resolve_full_recon(self.data_path.text().strip(), pn)
+        if info['kind'] == 'h5':
+            recon = info['h5_path']
+        elif info['kind'] == 'tiff':
+            recon = os.path.dirname(info['tiff_files'][0])
+        else:
+            why = "zarr is not supported" if info['kind'] == 'zarr' else "no full reconstruction found"
+            self.log_output.append(
+                f'<span>Auto crop: {os.path.basename(proj)}: {why}</span>')
+            return
+        if self._crop_review is not None and any(
+                os.path.normpath(e["recon"]) == os.path.normpath(recon)
+                for e in self._crop_review["entries"]):
+            self.log_output.append(
+                f'<span>Auto crop: {os.path.basename(recon)} is in the '
+                f'crop review; crop it there</span>')
+            return
+        self._release_full_h5_for_write(proj)   # the viewer must not hold the file
+        self._auto_crop_pending.append((proj, recon))
+        self._auto_crop_start()
+
+    def _auto_crop_start(self):
+        w = self._auto_crop_worker
+        if (w is not None and w.isRunning()) or not self._auto_crop_pending:
+            return
+        jobs, self._auto_crop_pending = self._auto_crop_pending, []
+        thr = self._crop_thr.value() if hasattr(self, "_crop_thr") else 0.45
+        margin = self._crop_margin.value() if hasattr(self, "_crop_margin") else 32
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto crop: {", ".join(os.path.basename(r) for _, r in jobs)} '
+            f'(thr {thr:.2f}, margin {margin} px)…</span>')
+        w = CropWorker("auto", jobs, self, thr=thr, margin=margin)
+        w.cropped.connect(self._on_cropped)
+        w.failed.connect(self._on_crop_failed)
+        w.skipped.connect(lambda p, r, why: self.log_output.append(
+            f'<span>Auto crop: {os.path.basename(r)}: {why}; left as it is</span>'))
+        w.finished.connect(self._auto_crop_start)   # next files that finished meanwhile
+        self._auto_crop_worker = w
+        w.start()
+
+    def _auto_crop_has(self, proj):
+        """True while ``proj``'s reconstruction is queued or being cropped."""
+        if not proj:
+            return False
+        n = os.path.normpath(proj)
+        w = self._auto_crop_worker
+        jobs = list(self._auto_crop_pending) + (list(w.jobs) if w is not None and w.isRunning() else [])
+        return any(os.path.normpath(j[0]) == n for j in jobs)
+
+    def _wait_auto_crop(self, proj=None):
+        """Block (keeping the GUI responsive) until queued auto crops are done
+        — all of them, or only ``proj``'s when given."""
+        busy = (lambda: self._auto_crop_has(proj)) if proj else self._auto_crop_busy
+        if not busy():
+            return
+        self.log_output.append(
+            '<span>Waiting for the automatic crops to finish…</span>')
+        while busy():
+            QApplication.processEvents()
+            time.sleep(0.1)
+
+    # ----- projection registration (Register button) -----
+    def _register_projections(self):
+        w = self._register_worker
+        if w is not None and w.isRunning():
+            w.stop()
+            self.log_output.append('<span style="color:orange;">Register: stopping…</span>')
+            return
+        files = [fi.get('path') for fi in self.batch_file_main_list
+                 if fi['checkbox'].isChecked() and fi.get('path')]
+        if not files and self.highlight_scan:
+            files = [self.highlight_scan]
+        files = [f for f in files
+                 if not os.path.splitext(os.path.basename(f))[0].endswith(ALIGN_SUFFIX)]
+        if not files:
+            QMessageBox.warning(self, "Register", "No files selected (already aligned files are skipped).")
+            return
+        exist = [f for f in files if os.path.exists(aligned_path_of(f))]
+        if exist:
+            r = QMessageBox.question(
+                self, "Register",
+                f"{len(exist)} file(s) already have an {ALIGN_SUFFIX}.h5 copy; "
+                "replace them?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                files = [f for f in files if f not in exist]
+                if not files:
+                    return
+        self.log_output.append(
+            f'<span style="color:#6a1b9a;">Register ({self.register_method.currentText()}): '
+            f'{len(files)} file(s); each is read twice (measure, then write '
+            f'{ALIGN_SUFFIX}.h5)…</span>')
+        self._register_last = {}
+        method = self.register_method.currentText()
+        cors = {}
+        if method == "reprojection":
+            for f in files:
+                row = self._find_row_by_filepath(f)
+                try:
+                    cors[f] = float(self.batch_file_main_list[row]['cor_input'].text().strip())
+                except (TypeError, ValueError, IndexError, KeyError):
+                    self.log_output.append(
+                        f'<span style="color:orange;">Register: {os.path.basename(f)} has no COR in '
+                        f'the table; using the detector mid-width. Set the COR first for a '
+                        f'reliable result.</span>')
+        w = RegisterWorker(files, self, method=method, cors=cors,
+                           gpu=int(self.cuda_full_box.value()))
+        w.message.connect(lambda p, m: self.log_output.append(
+            f'<span>Register: {os.path.basename(p)}: {html.escape(m)}</span>'))
+        w.progress.connect(self._on_register_progress)
+        w.done.connect(self._on_register_done)
+        w.failed.connect(lambda p, m: self.log_output.append(
+            f'<span style="color:red;">Register: {os.path.basename(p)}: {html.escape(m)}</span>'))
+        w.finished.connect(self._on_register_finished)
+        self._register_worker = w
+        self.register_btn.setText("Stop Register")
+        w.start()
+
+    def _on_register_progress(self, proj, stage, done, total):
+        pct = int(100 * done / max(1, total)) // 25 * 25
+        key = (proj, stage)
+        if self._register_last.get(key) != pct:
+            self._register_last[key] = pct
+            self.log_output.append(
+                f'<span>Register: {os.path.basename(proj)} '
+                f'{"measuring" if stage == "measure" else "writing"} {pct} %</span>')
+
+    def _on_register_done(self, proj, r):
+        name = os.path.basename(proj)
+        motion = (f'vertical rms {r["rms_dz"]:.2f} px (max {r["max_dz"]:.1f}), '
+                  f'horizontal rms {r["rms_dx"]:.2f} px (max {r["max_dx"]:.1f})')
+        if not r["reliable"]:
+            self.log_output.append(
+                f'<span style="color:orange;">Register: {name}: not reliable — '
+                f'{html.escape("; ".join(r["reasons"]))}. Nothing written.</span>')
+        elif r["out_file"]:
+            self.log_output.append(
+                f'<span style="color:#6a1b9a;">Register: {name}: {motion} → '
+                f'{os.path.basename(r["out_file"])}</span>')
+        else:
+            self.log_output.append(
+                f'<span>Register: {name}: {motion}; no motion to '
+                f'correct, nothing written.</span>')
+
+    def _on_register_finished(self):
+        self.register_btn.setText("Register")
+        self.log_output.append('<span style="color:#6a1b9a;">Register: done.</span>')
+        try:
+            self.refresh_main_table()     # show the new _aligned.h5 files
+        except Exception as e:
+            self.log_output.append(f'<span style="color:orange;">Register: table refresh: {e}</span>')
+
+    def _on_crop_failed(self, recon, msg):
+        self.log_output.append(
+            f'<span style="color:red;">Auto Crop: {os.path.basename(recon)}: {msg}</span>')
+
+    def _on_crop_detect_finished(self):
+        self.crop_btn.setEnabled(True)
+        entries, self._crop_entries = self._crop_entries, []
+        if entries:
+            self._crop_enter_review(entries)
+
+    # ----- crop review in the main viewer -----
+    def _build_crop_bar(self):
+        bar = QFrame()
+        bar.setObjectName("cropBar")
+        bar.setStyleSheet("QFrame#cropBar { border: 2px solid #2e7d32; border-radius: 4px; }")
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(6, 2, 6, 2)
+        outer.setSpacing(2)
+        lay = QHBoxLayout()          # row 1: file, include, planes, cancel
+        lay.setSpacing(6)
+        row2 = QHBoxLayout()         # row 2: threshold, margin, box, crop
+        row2.setSpacing(6)
+        outer.addLayout(lay)
+        outer.addLayout(row2)
+        title = QLabel("Crop")
+        title.setStyleSheet("font-weight: bold; color: #2e7d32;")
+        lay.addWidget(title)
+        self._crop_file_box = QComboBox()
+        self._crop_file_box.setMinimumWidth(120)
+        self._crop_file_box.currentIndexChanged.connect(self._crop_select_file)
+        lay.addWidget(self._crop_file_box, 1)
+        self._crop_include = QCheckBox("crop this file")
+        self._crop_include.toggled.connect(self._crop_include_toggled)
+        lay.addWidget(self._crop_include)
+        self._crop_plane_btns = {}
+        for key, label, tip in (("yx", "Top", "y × x plane, looking down z"),
+                                ("zx", "Front", "z × x plane, looking along y"),
+                                ("zy", "Side", "z × y plane, looking along x")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setMinimumWidth(60)
+            b.clicked.connect(lambda _c, k=key: self._crop_set_plane(k))
+            lay.addWidget(b)
+            self._crop_plane_btns[key] = b
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(lambda: self._crop_exit())
+        lay.addWidget(cancel)
+        row2.addWidget(QLabel("thr"))
+        self._crop_thr = QDoubleSpinBox()
+        self._crop_thr.setRange(0.05, 0.95)
+        self._crop_thr.setDecimals(2)
+        self._crop_thr.setSingleStep(0.05)
+        self._crop_thr.setValue(0.45)
+        self._crop_thr.setToolTip("Density threshold, as a fraction of the dense "
+                                  "material: raise it to leave out holders, "
+                                  "capillary walls and glue, lower it to keep "
+                                  "fainter material. Resets boxes you drew by hand.")
+        self._crop_thr.valueChanged.connect(lambda _v: self._crop_recompute(reset_manual=True))
+        row2.addWidget(self._crop_thr)
+        row2.addWidget(QLabel("margin"))
+        self._crop_margin = QSpinBox()
+        self._crop_margin.setRange(0, 2000)
+        self._crop_margin.setValue(32)
+        self._crop_margin.setSuffix(" px")
+        self._crop_margin.setToolTip("Voxels kept around the sample on every side. "
+                                     "Resets boxes you drew by hand.")
+        self._crop_margin.valueChanged.connect(lambda _v: self._crop_recompute(reset_manual=True))
+        row2.addWidget(self._crop_margin)
+        self._crop_info = QLabel("")
+        row2.addWidget(self._crop_info, 1)
+        self._crop_go = QPushButton("Crop")
+        self._crop_go.setStyleSheet("QPushButton { color: #2e7d32; font-weight: bold; }")
+        self._crop_go.clicked.connect(self._crop_confirm)
+        row2.addWidget(self._crop_go)
+        bar.setToolTip("The red box is the crop. Switch planes with Top / Front / "
+                       "Side; use Draw on the image toolbar to draw a new box on "
+                       "the current plane.")
+        bar.hide()
+        return bar
+
+    def _crop_enter_review(self, entries):
+        self._blank_viewer()   # no file handle kept on volumes about to be rewritten
+        for e in entries:
+            e["manual"] = False
+        self._crop_review = {"entries": entries, "idx": 0, "plane": "yx"}
+        self._crop_file_box.blockSignals(True)
+        self._crop_file_box.clear()
+        self._crop_file_box.addItems([os.path.basename(e["recon"].rstrip("/")) for e in entries])
+        self._crop_file_box.blockSignals(False)
+        self._crop_recompute(reset_manual=True, initial=True)
+        self._crop_bar.show()
+        self._crop_select_file(0)
+        self.log_output.append(
+            '<span style="color:#2e7d32;">Auto Crop: the red box on the viewer is '
+            'the crop. Check Top / Front / Side, adjust thr / margin or Draw a '
+            'box, then click Crop.</span>')
+
+    def _crop_nbytes(self, e):
+        return int(np.prod(e["sample"]["shape"])) * np.dtype(e["sample"]["info"]["dtype"]).itemsize
+
+    def _crop_update_keep(self, e):
+        b, shape = e["result"]["box"], e["sample"]["shape"]
+        e["result"]["keep"] = float(np.prod([b[a][1] - b[a][0] for a in "zyx"]) / np.prod(shape))
+        e["noop"] = crop_is_noop(b, shape)
+        e["freed"] = 0 if e["noop"] else self._crop_nbytes(e) * (1 - e["result"]["keep"])
+
+    def _crop_recompute(self, reset_manual=False, initial=False):
+        st = self._crop_review
+        if st is None:
+            return
+        for e in st["entries"]:
+            if reset_manual or not e.get("manual"):
+                e["result"] = crop_box_from_sample(e["sample"], self._crop_thr.value(),
+                                                   self._crop_margin.value())
+                e["manual"] = False
+            self._crop_update_keep(e)
+            if initial:
+                e["include"] = not e["noop"]
+            elif e["noop"]:
+                e["include"] = False
+        self._crop_refresh_labels()
+        self._crop_render()
+
+    def _crop_refresh_labels(self):
+        st = self._crop_review
+        e = st["entries"][st["idx"]]
+        b = e["result"]["box"]
+        self._crop_include.blockSignals(True)
+        self._crop_include.setChecked(bool(e.get("include")))
+        self._crop_include.setEnabled(not e["noop"])
+        self._crop_include.blockSignals(False)
+        self._crop_info.setText(
+            "volume is empty (all zeros)" if e["result"].get("empty") else
+            "nothing to crop" if e["noop"] else
+            f"z {b['z'][0]}–{b['z'][1]}  y {b['y'][0]}–{b['y'][1]}  x {b['x'][0]}–{b['x'][1]}"
+            f"  ({e['result']['keep'] * 100:.0f} %{', drawn' if e.get('manual') else ''})")
+        sel = [x for x in st["entries"] if x.get("include") and not x["noop"]]
+        gb = sum(x["freed"] for x in sel) / 1e9
+        self._crop_go.setText(f"Crop {len(sel)} — frees {gb:.1f} GB")
+        self._crop_go.setEnabled(bool(sel))
+
+    def _crop_select_file(self, idx):
+        st = self._crop_review
+        if st is None or not (0 <= idx < len(st["entries"])):
+            return
+        st["idx"] = idx
+        self._crop_refresh_labels()
+        self._crop_render(reset_view=True)
+
+    def _crop_set_plane(self, plane):
+        if self._crop_review is None:
+            return
+        self._crop_review["plane"] = plane
+        self._crop_render(reset_view=True)
+
+    def _crop_include_toggled(self, on):
+        st = self._crop_review
+        if st is not None:
+            st["entries"][st["idx"]]["include"] = bool(on)
+            self._crop_refresh_labels()
+
+    def _crop_render(self, reset_view=False):
+        """Show the current plane at voxel scale with the crop box."""
+        st = self._crop_review
+        if st is None:
+            return
+        e = st["entries"][st["idx"]]
+        plane = st["plane"]
+        for k, b in self._crop_plane_btns.items():
+            b.setChecked(k == plane)
+        smp = e["sample"]
+        n = dict(zip("zyx", smp["shape"]))
+        sc = {"z": smp["stride"], "y": smp["block"], "x": smp["block"]}
+        a0, a1 = plane[0], plane[1]
+        p = e["result"]["projections"][plane]
+        fill = np.nanmin(p) if np.isfinite(p).any() else 0.0
+        img = np.repeat(np.repeat(np.nan_to_num(p, nan=fill), sc[a0], axis=0),
+                        sc[a1], axis=1)[:n[a0], :n[a1]].astype(np.float32)
+        if reset_view:
+            self._reset_view_state()
+        self._crop_drawing = True
+        try:
+            self._display_array(img, None)
+            box = e["result"]["box"]
+            (r0, r1), (c0, c1) = box[a0], box[a1]
+            if VISPY_AVAILABLE:
+                self.roi_extent = (c0, c1, r0, r1)
+                self._draw_roi_visual()
+            else:
+                self._pg_roi_item = pg.RectROI([c0, r0], [c1 - c0, r1 - r0],
+                                               pen=pg.mkPen('r', width=2))
+                self._pg_roi_item.sigRegionChanged.connect(self._pg_roi_changed)
+                self._pg_view_box.addItem(self._pg_roi_item)
+                self._pg_roi_changed(self._pg_roi_item)
+        finally:
+            self._crop_drawing = False
+        names = {"yx": "top (y × x)", "zx": "front (z × x)", "zy": "side (z × y)"}
+        self.filename_label.setText(
+            f"{os.path.basename(e['recon'].rstrip('/'))} — {names[plane]} — "
+            f"std projection; red box = crop")
+
+    def _crop_roi_edited(self):
+        """A box drawn / dragged on the current plane sets that plane's two axes."""
+        st = self._crop_review
+        if st is None or self.roi_extent is None:
+            return
+        e = st["entries"][st["idx"]]
+        plane = st["plane"]
+        n = dict(zip("zyx", e["sample"]["shape"]))
+        x0, x1, y0, y1 = self.roi_extent
+        a0, a1 = plane[0], plane[1]
+        r = (int(max(0, round(y0))), int(min(n[a0], round(y1))))
+        c = (int(max(0, round(x0))), int(min(n[a1], round(x1))))
+        if r[1] - r[0] < 1 or c[1] - c[0] < 1:
+            return
+        box = dict(e["result"]["box"])
+        box[a0], box[a1] = r, c
+        e["result"] = dict(e["result"], box=box)
+        e["manual"] = True
+        self._crop_update_keep(e)
+        e["include"] = not e["noop"]
+        self._crop_refresh_labels()
+
+    def _crop_exit(self, blank=True):
+        if self._crop_review is None:
+            return
+        self._crop_review = None
+        self._crop_bar.hide()
+        if blank:
+            self._blank_viewer()
+        else:
+            self._clear_roi()
+
+    def _crop_confirm(self):
+        st = self._crop_review
+        if st is None:
+            return
+        sel = [e for e in st["entries"] if e.get("include") and not e["noop"]]
+        if not sel:
+            return
+        # Checked again here: a reconstruction may have been started while
+        # the review was open, and cropping would rewrite a file being written.
+        if self.batch_running or self._running_full_file:
+            QMessageBox.warning(self, "Auto Crop",
+                                "A reconstruction is running. Wait for it to finish, "
+                                "then press Crop again.")
+            return
+        gb = sum(e["freed"] for e in sel) / 1e9
+        r = QMessageBox.question(
+            self, "Crop reconstructions",
+            f"Crop {len(sel)} reconstruction(s) in place and free {gb:.1f} GB?\n\n"
+            "The voxels outside each red box are deleted and cannot be "
+            "recovered without reconstructing again. The offset into the "
+            "original volume is recorded in the file "
+            "(crop_offset_zyx, or crop.json for TIFF).",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if r != QMessageBox.Yes:
+            return
+        self._crop_exit()
+        jobs = [(e["proj"], e["recon"], e["result"]["box"]) for e in sel]
+        self.crop_btn.setEnabled(False)
+        self._crop_progress_shown = {}
+        w = CropWorker("apply", jobs, self)
+        w.progress.connect(self._on_crop_progress)
+        w.cropped.connect(self._on_cropped)
+        w.failed.connect(self._on_crop_failed)
+        w.finished.connect(lambda: (self.crop_btn.setEnabled(True), self.log_output.append(
+            '<span style="color:#2e7d32;">Auto Crop: done.</span>')))
+        self._crop_worker = w
+        w.start()
+
+    def _on_crop_progress(self, recon, done, total):
+        pct = int(100 * done / max(1, total)) // 25 * 25
+        if self._crop_progress_shown.get(recon) != pct and pct < 100:
+            self._crop_progress_shown[recon] = pct
+            self.log_output.append(
+                f'<span>Auto Crop: {os.path.basename(recon)} {pct} %</span>')
+
+    def _on_cropped(self, proj, recon, shape):
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto Crop: {os.path.basename(recon)} → '
+            f'{shape[0]}×{shape[1]}×{shape[2]}</span>')
+        row = self._find_row_by_filepath(proj)
+        info = self._resolve_full_recon(self.data_path.text().strip(),
+                                        os.path.splitext(os.path.basename(proj))[0])
+        if row is not None and info['kind'] and info['range'] is not None:
+            n1, n2 = info['range']
+            self._update_row(row=row, color='green', status=f"Full {n1}-{n2}")
 
     def _blocked_auto_values(self):
         """Values that came from detection rather than being typed by the
@@ -7296,6 +8102,98 @@ class TomoGUI(QWidget):
             if tok == flag:
                 return cmd[i + 1]
         return None
+
+    def _uses_config(self, cmd):
+        """True when the command reads a tomocupy --config file: rows / nsino
+        set there must not be overridden by the automatic ones."""
+        if "--config" not in cmd:
+            return False
+        self.log_output.append(
+            '<span>Auto nsino / Auto rows: config file in use; '
+            'keeping its values</span>')
+        return True
+
+    def _inject_auto_nsino(self, cmd):
+        """With *Auto nsino* ticked, give a try reconstruction the --nsino of
+        the row with the most sample (from the 0 and 90 degree projections).
+        A --nsino already in the command (Reconstruction tab, CamRot) wins."""
+        box = getattr(self, "auto_nsino_box", None)
+        if (box is None or not box.isChecked() or not cmd
+                or self._cmd_exe(cmd) != "tomocupy"
+                or self._cmd_value(cmd, "--reconstruction-type") != "try"
+                or "--nsino" in cmd):
+            return cmd
+        if self._uses_config(cmd):
+            return cmd
+        fn = self._cmd_value(cmd, "--file-name")
+        if not fn:
+            return cmd
+        cache = self.__dict__.setdefault("_auto_nsino_cache", {})
+        try:
+            key = (os.path.normpath(fn), os.path.getmtime(fn))
+            if key not in cache:
+                cache[key] = nsino_from_projections(fn)
+            ns = cache[key]
+        except Exception as e:
+            self.log_output.append(
+                f'<span style="color:orange;">Auto nsino: {os.path.basename(fn)}: {e}; '
+                f'keeping the default</span>')
+            return cmd
+        if ns is None:
+            self.log_output.append(
+                f'<span>Auto nsino: no isolated sample in '
+                f'{os.path.basename(fn)}; keeping the default</span>')
+            return cmd
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto nsino: {os.path.basename(fn)} → '
+            f'--nsino {ns}</span>')
+        return list(cmd) + ["--nsino", str(ns)]
+
+    def _inject_auto_rows(self, cmd):
+        """With *Auto rows* ticked, give a full reconstruction --start-row /
+        --end-row around the sample, found from the first projection (about
+        half a second). Done here rather than on the reconstruction host, so
+        remote machines need nothing extra installed. Rows set by hand win."""
+        box = getattr(self, "auto_rows_box", None)
+        if (box is None or not box.isChecked() or not cmd
+                or self._cmd_exe(cmd) != "tomocupy"
+                or self._cmd_value(cmd, "--reconstruction-type") != "full"
+                or "--start-row" in cmd or "--end-row" in cmd):
+            return cmd
+        if self._uses_config(cmd):
+            return cmd
+        fn = self._cmd_value(cmd, "--file-name")
+        if not fn:
+            return cmd
+        # The rows come from the 0-degree view; with laminography or a
+        # rotated projection the sample covers other rows at other angles.
+        for flag in ("--lamino-angle", "--rotate-proj-angle"):
+            try:
+                tilted = abs(float(self._cmd_value(cmd, flag) or 0)) > 1e-6
+            except ValueError:
+                tilted = True
+            if tilted:
+                self.log_output.append(
+                    f'<span>Auto rows: {flag} set; '
+                    f'reconstructing all rows</span>')
+                return cmd
+        try:
+            binning = int(self._cmd_value(cmd, "--binning") or 0)
+            rows = rows_from_projection(fn, full_binning=binning)
+        except Exception as e:
+            self.log_output.append(
+                f'<span style="color:orange;">Auto rows: {os.path.basename(fn)}: {e}; '
+                f'reconstructing all rows</span>')
+            return cmd
+        if rows is None:
+            self.log_output.append(
+                f'<span>Auto rows: {os.path.basename(fn)}: sample '
+                f'fills the height; all rows</span>')
+            return cmd
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto rows: {os.path.basename(fn)} → rows '
+            f'{rows[0]}-{rows[1]}</span>')
+        return list(cmd) + ["--start-row", str(rows[0]), "--end-row", str(rows[1])]
 
     def _warn_recon_ignored(self, cmd):
         """Warn when ``tomocupy recon`` is given settings it discards.
@@ -7480,6 +8378,11 @@ class TomoGUI(QWidget):
                 raise RuntimeError(
                     f"tomocupy at nsino={nsino} did not produce "
                     f"center_of_rotation.txt")
+            ok, score = self._ai_score_ok(proj_file)
+            if not ok:
+                raise RuntimeError(
+                    f"AI result at nsino={nsino} is uncertain (COR {ai_cor:.2f}, "
+                    f"score {score:.2f}); camera rotation not estimated")
             return ai_cor
 
         nsino_top, nsino_bottom = 0.1, 0.9
@@ -7739,12 +8642,12 @@ class TomoGUI(QWidget):
         )
         for fi, old, newv, series, reason in changes:
             self.log_output.append(
-                f'  <b>{fi["filename"]}</b> <span style="color:#888;">[{series}]</span>'
+                f'  <b>{fi["filename"]}</b> <span>[{series}]</span>'
               f' : {old or "(empty)"} → {newv:.2f}   [{reason}]'
             )
         for fi, series, reason in skipped:
             self.log_output.append(
-              f'<span style="color:#888;"> <b>{fi["filename"]}</b> [{series}] '
+              f'<span> <b>{fi["filename"]}</b> [{series}] '
                 f'skipped — {reason}</span>'
             )
 
@@ -7762,7 +8665,7 @@ class TomoGUI(QWidget):
         if dropped_small:
             selected_files = [f for f in selected_files if not f.get('skipped_small')]
             self.log_output.append(
-              f'<span style="color:#888;">ignoring {len(dropped_small)} '
+              f'<span>ignoring {len(dropped_small)} '
                 f'small-file row(s) flagged as aborted scans.</span>'
             )
             for fi in dropped_small:
@@ -7772,6 +8675,17 @@ class TomoGUI(QWidget):
                     pass
         if not selected_files:
             QMessageBox.warning(self, "Warning", "No files selected.")
+            return
+
+        # Each phase waits for its own queue to finish before reading the
+        # results. With a queue already running the jobs would only be
+        # appended to it, the phases would read results that do not exist
+        # yet, and Phase B would already have removed the previous AI CORs.
+        if self.batch_running:
+            QMessageBox.warning(
+                self, "Batch running",
+                "A batch is already running. Wait for it to finish or Stop it "
+                "before starting Batch AI Reco.")
             return
 
         if not self._ai_model_paths_ok():
@@ -7845,7 +8759,7 @@ class TomoGUI(QWidget):
         # / series donor will be seeded with image_width / 2 further down.
         if missing_seed:
             self.log_output.append(
-              f'<span style="color:#888;">{len(missing_seed)} file(s) have '
+              f'<span>{len(missing_seed)} file(s) have '
                 f'no COR anywhere; they will be seeded with mid-width at '
                 f'dispatch time.</span>'
             )
@@ -7931,7 +8845,7 @@ class TomoGUI(QWidget):
             parts = ", ".join(f"{n} file(s) at {v:.1f}"
                               for v, n in sorted(by_val.items()))
             self.log_output.append(
-                f'<span style="color:#888;">AI seed fallback (mid-width): '
+                f'<span>AI seed fallback (mid-width): '
                 f'{parts}</span>'
             )
 
@@ -7954,12 +8868,12 @@ class TomoGUI(QWidget):
                                             num_gpus=num_gpus, machine=machine)
             elif skip_try_for_ai:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase A (Try) skipped — '
+                  '<span>── Phase A (Try) skipped — '
                     'Phase B (AI COR) will run try + inference in one call.</span>'
                 )
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase A (Try) skipped — '
+                  '<span>── Phase A (Try) skipped — '
                     'using existing try_center TIFFs.</span>'
                 )
 
@@ -7971,6 +8885,26 @@ class TomoGUI(QWidget):
                     f'Row COR is used as the AI seed; the AI refines around it.</span>'
                 )
                 QApplication.processEvents()
+                # Remove every selected file's previous AI result up front: a
+                # job that is skipped (VRAM check, Stop) or fails must not
+                # leave last run's center_of_rotation.txt to be read as new.
+                self._infer_ok = set()
+                phase_b_start = time.time()
+                for fi in selected_files:
+                    pf = fi.get('path') or fi.get('file')
+                    if not pf:
+                        continue
+                    tdir = os.path.join(self._recon_folder(data_folder), "try_center",
+                                        os.path.splitext(os.path.basename(pf))[0])
+                    try:
+                        for stale in (os.path.join(tdir, 'center_of_rotation.txt'),
+                                      os.path.join(tdir, 'test_results.json')):
+                            if os.path.exists(stale):
+                                os.remove(stale)
+                    except OSError as e:
+                        self.log_output.append(
+                            f'<span style="color:orange;"> could not remove old '
+                            f'{stale}: {e}</span>')
                 self._run_batch_with_queue(selected_files, recon_type='infer',
                                             num_gpus=num_gpus, machine=machine)
 
@@ -7996,11 +8930,27 @@ class TomoGUI(QWidget):
                     # `float(raw[-1].split()[-1])` here silently gave Phase
                     # C the smallest tied candidate (e.g. 807.5 instead of
                     # tomocupy's 818.25 mean on sample 724).
+                    if os.path.normpath(proj_file) not in self._infer_ok:
+                        failed_inf.append(basename)
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: AI job did not '
+                            f'complete in this run (skipped or failed); COR not '
+                            f'updated</span>'
+                        )
+                        continue
                     if not os.path.exists(cor_txt):
                         failed_inf.append(basename)
                         self.log_output.append(
                             f'<span style="color:red;"> {basename}: '
                             f'no center_of_rotation.txt</span>'
+                        )
+                        continue
+                    if os.path.getmtime(cor_txt) < phase_b_start - 5:
+                        failed_inf.append(basename)
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: '
+                            f'center_of_rotation.txt is from an earlier run; '
+                            f'COR not updated</span>'
                         )
                         continue
                     ai_cor = self._read_ai_cor_from_try_dir(proj_file)
@@ -8012,7 +8962,22 @@ class TomoGUI(QWidget):
                         )
                         continue
 
+                    ok, score = self._ai_score_ok(proj_file)
+                    if not ok:
+                        failed_inf.append(basename)
+                        self._set_status_by_filename(
+                            basename, f"AI uncertain ({score:.2f})", status_col=3,
+                            filename_col=1, color="red")
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: AI uncertain — COR '
+                            f'{ai_cor:.2f} has score {score:.2f} (< '
+                            f'{self.ai_min_score.value():.2f}); not written, no Full</span>')
+                        continue
+
                     txt = f"{ai_cor:.2f}"
+                    if score is not None:
+                        self.log_output.append(
+                            f'<span> {basename}: AI score {score:.2f}</span>')
 
                     # Find the row by scanning column 1 directly. This is the
                     # authoritative lookup — ignores fi['row'] entirely.
@@ -8052,7 +9017,7 @@ class TomoGUI(QWidget):
                     inferred += 1
                     if old_txt == txt:
                         self.log_output.append(
-                          f'<span style="color:#888;"> {basename}: '
+                          f'<span> {basename}: '
                             f'{txt} (unchanged)</span>'
                         )
                     else:
@@ -8076,7 +9041,7 @@ class TomoGUI(QWidget):
                 )
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase B (Infer) skipped — '
+                  '<span>── Phase B (Infer) skipped — '
                     'Full will use CORs already in the table.</span>'
                 )
 
@@ -8096,11 +9061,12 @@ class TomoGUI(QWidget):
                                             num_gpus=num_gpus, machine=machine)
             else:
                 self.log_output.append(
-                  '<span style="color:#888;">── Phase C (Full) skipped.</span>'
+                  '<span>── Phase C (Full) skipped.</span>'
                 )
 
             # ── Phase D (optional): upload reconstructions to TomoLog ──
             if run_tomolog:
+                self._wait_auto_crop()   # upload the cropped volumes, not files being rewritten
                 self.log_output.append(
                   '<span style="color:#1a8cff;">── Phase D: TomoLog upload '
                     '(sequential, one file at a time)…</span>'
@@ -8246,8 +9212,23 @@ class TomoGUI(QWidget):
             f'batch_running={self.batch_running}</span>'
         )
         self.log_output.append(
-          '<span style="color:#888;">⚙️ Using current GUI tab settings for every file in this batch.</span>'
+          '<span>⚙️ Using current GUI tab settings for every file in this batch.</span>'
         )
+
+        # A running queue owns one machine's GPU slots: jobs for another
+        # machine cannot share them (they would wait for, and be numbered by,
+        # the first machine's GPUs).
+        if self.batch_running and machine != getattr(self, "batch_current_machine", machine):
+            self.log_output.append(
+                f'<span style="color:red;">A batch is running on '
+                f'{self.batch_current_machine}; these {len(selected_files)} job(s) for '
+                f'{machine} were not added. Wait for it to finish or Stop it, then '
+                f'start again.</span>')
+            QMessageBox.warning(
+                self, "Batch running",
+                f"A batch is running on {self.batch_current_machine}.\n"
+                f"Wait for it to finish or Stop it before starting jobs on {machine}.")
+            return
 
         jobs_to_add = [(f, recon_type, machine) for f in selected_files]
 
@@ -8300,7 +9281,7 @@ class TomoGUI(QWidget):
                       len(self.batch_available_gpus))
             if counts != _last_counts:
                 self.log_output.append(
-                    f'<span style="color:gray;">🔄 Queue: '
+                    f'<span>🔄 Queue: '
                     f'{counts[0]} queued, {counts[1]} running, '
                     f'{counts[2]} GPUs free</span>')
                 _last_counts = counts
@@ -8314,7 +9295,7 @@ class TomoGUI(QWidget):
                 try:
                     self._set_status_by_filename(
                         os.path.basename(file_info["filename"]),
-                        f"Running on GPU {gpu_id}",
+                        f"Running on {job_machine} GPU {gpu_id}",
                         status_col=3,
                         filename_col=1,
                         color="yellow"
@@ -8393,12 +9374,17 @@ class TomoGUI(QWidget):
                                 # write is done by a single clean pass at the
                                 # end of Phase B (see _batch_run_ai_selected)
                                 # so there's exactly one update path and no
-                                # stale-widget races.
+                                # stale-widget races. Phase B only trusts
+                                # center_of_rotation.txt of jobs recorded here.
                                 status_text = "Inferred"
                                 status_color = "#27ae60"
+                                ok_path = file_info.get("path") or file_info.get("file")
+                                if ok_path:
+                                    self._infer_ok.add(os.path.normpath(ok_path))
                             else:  # full
                                 # Check output directory for actual slice numbers
                                 status_text, status_color = self._get_full_recon_status(file_info["filename"])
+                                self._queue_auto_crop(file_info.get("path") or file_info.get("file"))
 
                             self._set_status_by_filename(
                                 os.path.basename(file_info["filename"]),
@@ -8419,7 +9405,7 @@ class TomoGUI(QWidget):
                             self.log_output.append(f'<span style="color:red;">GPU {gpu_id} failed {job_recon_type}: {file_info["filename"]}</span>')
                     except RuntimeError:
                         self.log_output.append(
-                          f'<span style="color:gray;">GPU {gpu_id} finished: {file_info["filename"]} (widget deleted)</span>'
+                          f'<span>GPU {gpu_id} finished: {file_info["filename"]} (widget deleted)</span>'
                         )
 
                     completed_gpus.append(gpu_id)
@@ -8573,12 +9559,13 @@ class TomoGUI(QWidget):
             data_folder = self.data_path.text().strip()
             proj_name = os.path.splitext(filename)[0]
             try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
-            stale = os.path.join(try_dir, "center_of_rotation.txt")
-            if os.path.exists(stale):
-                try:
-                    os.remove(stale)
-                except OSError:
-                    pass
+            for stale in (os.path.join(try_dir, "center_of_rotation.txt"),
+                          os.path.join(try_dir, "test_results.json")):
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
 
             # Per-file COR seed: row first, top-bar fallback (same policy
             # as the try phase).
@@ -8628,7 +9615,7 @@ class TomoGUI(QWidget):
             # from the Reconstruction tab would silently override "ai").
             cmd = self._apply_ai_cor(cmd)
 
-            cmd = self._get_batch_machine_command(cmd, machine)
+            cmd = self._get_batch_machine_command(cmd, machine, gpu_id)
             p = QProcess(self)
             p.setProcessChannelMode(QProcess.SeparateChannels)
             p.readyReadStandardOutput.connect(
@@ -8688,7 +9675,9 @@ class TomoGUI(QWidget):
 
         elif recon_type == 'full':
             # Same file about to be rewritten by tomocupy — release the
-            # viewer's H5 handle if it points at this dataset.
+            # viewer's H5 handle if it points at this dataset, and let an
+            # automatic crop of its previous volume finish first.
+            self._wait_auto_crop(file_path)
             self._release_full_h5_for_write(file_path)
             recon_way = self.recon_way_box_full.currentText()
             cor_val = file_info['cor_input'].text().strip()
@@ -8780,7 +9769,7 @@ class TomoGUI(QWidget):
         self.log_output.append(f'{cmd}')    
 
         # <<< FIX: assign wrapped cmd (previously return value was ignored)
-        cmd = self._get_batch_machine_command(cmd, machine)  # <<< FIX
+        cmd = self._get_batch_machine_command(cmd, machine, gpu_id)
 
         # Check if user wants terminal window for remote jobs
         use_terminal = self.batch_use_terminal.isChecked() and machine != "Local"
@@ -8850,61 +9839,100 @@ class TomoGUI(QWidget):
     # - "queue size NNN | |...| X.X%" are the per-chunk progress bars.
     # - "Saving log at …" / "Clearing the output folder" / rm-cannot-remove
     #   are startup noise.
+    _ANSI_RE = __import__("re").compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    _TS_RE = __import__("re").compile(
+        r"^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})(?:,\d+)? - ")
+    _PROGRESS_RE = __import__("re").compile(
+        r"queue size\s*\d+\s*\|\s*(.*?)\s*\|.*\|\s*([\d.]+)%")
     _TOMOCUPY_NOISE_PATTERNS = (
-        __import__("re").compile(r"queue size\s*\d+\s*\|"),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- [a-z0-9][a-z0-9_-]*: "),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- Saving log at "),
-        __import__("re").compile(r"^\s*\d{4}-\d{2}-\d{2}[^-]*- Clearing the output folder"),
         __import__("re").compile(r"^\s*rm: cannot remove "),
         __import__("re").compile(r"^\s*Downsample factor is \d+\. No resizing applied"),
         __import__("re").compile(r"^\s*Requantizing using \d+ bits"),
     )
 
     def _on_process_output(self, process, filename, is_error=False):
-        """Handle stdout/stderr from batch reconstruction processes.
+        """Show a reconstruction's stdout / stderr in the GUI log, and copy
+        it unchanged to the terminal tomogui was started from.
 
-        Mirrors the child process's output to BOTH the GUI log panel and
-        the parent terminal (sys.stdout / sys.stderr). Users running tomogui
-        from a shell expect to see tomocupy progress in that shell, not just
-        in the GUI's log widget. The GUI log drops obvious noise (args
-        dumps, progress bars, …) because [cmd/<file>] already shows the
-        full invocation and the queue window shows live status.
-        """
+        tomocupy colours its log lines (and logs to stderr), draws a progress
+        bar with carriage returns and starts with a ~100-line settings list.
+        In the log: colour codes are removed and the line is coloured by its
+        level, the time stamp is shortened, progress is shown every 10 %, and
+        the settings list is one line unless *All output* is ticked."""
         import sys
+        import html
         if is_error:
             data = bytes(process.readAllStandardError()).decode(errors="ignore")
-            color = "orange"
             sink = sys.stderr
         else:
             data = bytes(process.readAllStandardOutput()).decode(errors="ignore")
-            color = "gray"
             sink = sys.stdout
-
-        if not data.strip():
+        if not data:
             return
-
-        basename = os.path.basename(filename)
-        # Terminal gets everything (unchanged) — that's where power users
-        # debug. The GUI log gets a filtered subset.
         try:
-            sink.write(data if data.endswith("\n") else data + "\n")
+            sink.write(data)
             sink.flush()
         except (OSError, ValueError):
             pass
 
-        def _is_noise(line):
-            for pat in self._TOMOCUPY_NOISE_PATTERNS:
-                if pat.search(line):
-                    return True
-            return False
-
-        for line in data.strip().split('\n'):
-            s = line.strip()
-            if not s or _is_noise(s):
+        st = getattr(process, "_tg_out", None)
+        if st is None:
+            st = {"buf": {False: "", True: ""}, "dump": False, "dump_n": 0, "pct": {}}
+            try:
+                process._tg_out = st
+            except Exception:
+                pass
+        import re
+        text = (st["buf"][is_error] + data).replace("\r\n", "\n")
+        parts = re.split(r"[\r\n]", text)
+        st["buf"][is_error] = parts.pop()          # unfinished line
+        show_all = bool(getattr(self, "log_all_box", None) and self.log_all_box.isChecked())
+        base = html.escape(os.path.basename(filename))
+        out = []
+        for raw in parts:
+            if "\x1b[91m" in raw or "\x1b[41m" in raw:
+                color = "red"
+            elif "\x1b[33m" in raw:
+                color = "darkorange"
+            else:
+                color = None                     # theme text colour
+            line = self._ANSI_RE.sub("", raw).rstrip()
+            if not line.strip():
                 continue
-            self.log_output.append(
-                f'<span style="color:{color};">[{basename}] {s}</span>'
-            )
+            m = self._PROGRESS_RE.search(line)
+            if m:
+                label, pct = m.group(1) or "progress", float(m.group(2))
+                step = int(pct // 10)
+                if st["pct"].get(label) == step:
+                    continue
+                st["pct"][label] = step
+                out.append(("#1a8cff", f"{label} {pct:.0f} %"))
+                continue
+            line = self._TS_RE.sub(r"\1 ", line)
+            low = line.lower()
+            if "status start" in low and "tomocupy" in low:
+                st["dump"], st["dump_n"] = True, 0
+                if not show_all:
+                    continue
+            elif st["dump"]:
+                if "status end" in low and "tomocupy" in low:
+                    st["dump"] = False
+                    if not show_all:
+                        out.append((None, f"(tomocupy settings: {st['dump_n']} lines, "
+                                            f"shown with All output)"))
+                        continue
+                else:
+                    st["dump_n"] += 1
+                    if not show_all:
+                        continue
+            elif not show_all and any(pt.search(line) for pt in self._TOMOCUPY_NOISE_PATTERNS):
+                continue
+            if color is None and re.search(r"Traceback|Error|error:|Killed|No such file", line):
+                color = "red"
+            out.append((color, line))
+        for color, line in out:
+            style = f' style="color:{color};"' if color else ""
+            self.log_output.append(f'<span{style}>[{base}] {html.escape(line)}</span>')
 
     def _set_cor_cell(self, file_info, cor_val):
         """Robustly update a batch-table row's COR cell. Returns True iff
@@ -8975,7 +10003,7 @@ class TomoGUI(QWidget):
             unchanged = False
         if unchanged:
             self.log_output.append(
-              f'<span style="color:#888;"> COR {base}: AI returned '
+              f'<span> COR {base}: AI returned '
                 f'the same value ({txt}) as was already in the cell '
                 f'[{widgets_written}/{widgets_seen} widget(s) updated]</span>'
             )
@@ -9000,8 +10028,64 @@ class TomoGUI(QWidget):
         """Toggle between bright and dark themes"""
         self.theme_manager.toggle_theme()
 
+    _LOG_COLORS = {
+        # colour in the code: (light theme, dark theme)
+        "red": ("#c62828", "#ff6b6b"),
+        "orange": ("#e65100", "#ffb74d"),
+        "darkorange": ("#e65100", "#ffb74d"),
+        "#b26a00": ("#b26a00", "#ffb74d"),
+        "green": ("#1b5e20", "#69f0ae"),
+        "#2e7d32": ("#1b5e20", "#69f0ae"),
+        "#27ae60": ("#1b5e20", "#69f0ae"),
+        "blue": ("#0d47a1", "#64b5f6"),
+        "#1a8cff": ("#0d47a1", "#64b5f6"),
+        "#00796b": ("#004d40", "#4db6ac"),
+        "#00838f": ("#006064", "#4dd0e1"),
+        "#6a1b9a": ("#4a148c", "#ce93d8"),
+        "#6c3483": ("#4a148c", "#ce93d8"),
+        "#8e44ad": ("#4a148c", "#ce93d8"),
+        "magenta": ("#880e4f", "#ff80ab"),
+        "#c62828": ("#b71c1c", "#ff6b6b"),
+        "#26a69a": ("#00695c", "#64ffda"),
+        "#ff8c00": ("#e65100", "#ffb74d"),
+        "#666": ("#333333", "#c0c0c0"),
+    }
+    _LOG_COLOR_RE = __import__("re").compile(r'color:\s*([#\w]+)\s*;')
+
+    def _log_colors(self, text):
+        if not isinstance(text, str) or "color:" not in text:
+            return text
+        try:
+            dark = self.theme_manager.get_current_theme() == "dark"
+        except Exception:
+            dark = False
+        def sub(m):
+            pair = self._LOG_COLORS.get(m.group(1).lower())
+            return f"color:{pair[1] if dark else pair[0]};" if pair else m.group(0)
+        return self._LOG_COLOR_RE.sub(sub, text)
+
+    def _restyle_accents(self, theme_name):
+        """Buttons / check boxes / labels that set their own text colour get
+        a version of it readable on the theme's background."""
+        dark = theme_name == "dark"
+        for w in self.findChildren((QPushButton, QCheckBox, QLabel)):
+            css = w.property("_tg_css")
+            if css is None:
+                css = w.styleSheet()
+                if "color:" not in css.replace(" ", ""):
+                    continue
+                w.setProperty("_tg_css", css)
+            def sub(m):
+                pair = self._LOG_COLORS.get(m.group(1).lower())
+                return f"color:{pair[1] if dark else pair[0]};" if pair else m.group(0)
+            # only text colour, not border / background colours
+            w.setStyleSheet(self._ACCENT_RE.sub(sub, css))
+
+    _ACCENT_RE = __import__("re").compile(r'(?<![-\w])color:\s*([#\w]+)\s*;')
+
     def _on_theme_changed(self, theme_name):
         """Callback when theme changes - update UI elements"""
+        self._restyle_accents(theme_name)
         if hasattr(self, 'claude'):
             self.claude.apply_theme()
         # Update theme toggle button icon

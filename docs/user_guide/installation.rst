@@ -110,18 +110,19 @@ Verify::
 AI model checkpoints
 ~~~~~~~~~~~~~~~~~~~~
 
-The AI center-of-rotation search uses a bundled copy of ``tomocor_infer``
-in ``src/tomogui/_tomocor_infer/`` so you do **not** need to install
-``tomocor`` separately. You *do* need the model weights:
+The AI center-of-rotation search runs inside TomoCuPy (``tomocupy.ai``,
+which needs PyTorch in the same env), so nothing extra is installed for
+it. You *do* need the model weights:
 
 - **FINE** (``--infer-model-path``): default
   ``<env>/site-packages/tomogui/AImodels/fine_v2.pt``
 - **FULL** (``--bin-infer-model-path``): default
   ``/home/beams/TANGS/conda/tomocor_models/.../checkpoints/epoch_26.pt``
 
-Both can be overridden per-run via the Browse button in the AI tab. See
-``src/tomogui/AImodels/README.txt`` for current defaults and architecture
-notes.
+Both can be overridden per-run via the Browse button on the AI COR tab.
+The two checkpoints have different architectures and are not
+interchangeable. See ``src/tomogui/AImodels/README.txt`` for current
+defaults and architecture notes.
 
 Installation Methods
 --------------------
@@ -195,6 +196,72 @@ Check the install mode with::
 
 Editable installs show ``"editable": true`` inside ``dir_info``.
 
+Remote use in a web browser
+---------------------------
+
+``scripts/tomogui_web.sh`` runs TomoGUI in a password-protected TigerVNC
+virtual desktop and serves it as a web page over HTTPS (noVNC +
+websockify), so it can be used from any computer on the APS VPN with only a
+browser:
+
+.. code-block:: bash
+
+   vncpasswd                          # once: set the VNC password
+   scripts/tomogui_web.sh start       # prints the URL
+   # browser: https://<reconstruction machine>:6080/  (screen follows the browser window)
+   #          accept the self-signed certificate, enter the VNC password
+   scripts/tomogui_web.sh stop        # when done (also: status)
+
+One-time setup in ``~/opt/novnc`` (no root): websockify
+(``pip install --target ~/opt/novnc/pylib websockify``), the noVNC release
+unpacked as ``~/opt/novnc/noVNC``, and a self-signed certificate
+(``self.pem`` / ``self.key``, made with ``openssl req -x509``). The VNC port
+itself only accepts local connections; the page is reachable by anyone on
+the APS network / VPN who has the password, so use a strong one and stop the
+session when done. Port and starting size: ``TOMOGUI_WEB_PORT`` (6080),
+``TOMOGUI_WEB_SIZE`` (1800x1050).
+
+**Screen size.** noVNC uses *remote resizing*: the virtual desktop takes the
+size of the browser window and the TomoGUI main window stays maximized, so
+text stays sharp. If the view is cropped:
+
+- reload the page with Ctrl+Shift+R (Cmd+Shift+R) to get the current noVNC
+  code;
+- in the noVNC side panel → ⚙ Settings, set *Scaling Mode* to *Remote
+  Resizing* (a setting saved in the browser earlier can override the
+  default), or open the plain ``https://<host>:6080/`` address;
+- TomoGUI's main window cannot shrink below 1050 × 598 pixels: enlarge the
+  browser window or go full screen (F11), or choose *Local Scaling* to
+  shrink the whole picture instead.
+
+The machine is behind the APS / Argonne firewall: from outside, connect the
+APS VPN first (or use an approved SSH gateway); do not expose it with
+tunnelling services.
+
+Remote use (VNC)
+----------------
+
+TomoGUI can run on the reconstruction machine as a VNC server (Qt's built-in
+VNC platform) and be used from a remote computer, e.g. over the APS VPN:
+
+.. code-block:: bash
+
+   # on the reconstruction machine
+   scripts/tomogui_vnc.sh            # port 5999, 1800x1050; or: tomogui_vnc.sh PORT WxH
+   # on the remote computer
+   ssh -L 5999:localhost:5999 usertxm@<reconstruction machine>
+   # then open a VNC viewer on localhost:5999
+   # (macOS: Finder > Go > Connect to Server > vnc://localhost:5999)
+
+Qt's VNC server has **no password**, so always connect through the SSH
+tunnel. The image viewer uses the pyqtgraph renderer in this mode (no
+OpenGL). The script also works around two environment issues: it unsets
+``QT_QPA_PLATFORM_PLUGIN_PATH`` (set in ``~/.bashrc`` to another env's
+plugins) and preloads the env's ``libfreetype`` (PyQt5's vnc plugin otherwise
+fails with ``undefined symbol: FT_Get_Colorline_Stops``). Qt's ``webgl``
+platform does not work for TomoGUI: it supports only Qt Quick, not widget
+applications. NoMachine (``/usr/NX``) is an alternative with a desktop client.
+
 Troubleshooting
 ---------------
 
@@ -231,7 +298,7 @@ Verify::
 AI Reco model not found
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In the AI tab, set *--infer-model-path* / *--bin-infer-model-path* to an
-absolute path reachable **from the host that will run the recon** (SSH
+On the AI COR tab, set *--infer-model-path* / *--bin-infer-model-path* to
+an absolute path reachable **from the host that will run the recon** (SSH
 targets, batch workers). The GUI defaults assume the beamline's canonical
-checkpoint tree.
+checkpoint tree. A FULL search needs both paths.

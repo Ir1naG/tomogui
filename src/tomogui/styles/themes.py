@@ -6,7 +6,7 @@ Provides bright and dark theme stylesheets for PyQt5 widgets
 BRIGHT_THEME = """
 QWidget {
     background-color: #f5f5f5;
-    color: #212121;
+    color: #000000;
     font-family: Arial, sans-serif;
 }
 
@@ -19,7 +19,7 @@ QPushButton {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 5px 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QPushButton:hover {
@@ -41,7 +41,7 @@ QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 3px;
-    color: #212121;
+    color: #000000;
 }
 
 QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
@@ -53,7 +53,7 @@ QComboBox {
     border: 1px solid #bdbdbd;
     border-radius: 3px;
     padding: 3px;
-    color: #212121;
+    color: #000000;
 }
 
 QComboBox:hover {
@@ -67,11 +67,11 @@ QComboBox::drop-down {
 QComboBox QAbstractItemView {
     background-color: #ffffff;
     selection-background-color: #e0e0e0;
-    selection-color: #212121;
+    selection-color: #000000;
 }
 
 QLabel {
-    color: #212121;
+    color: #000000;
     background-color: transparent;
 }
 
@@ -80,14 +80,14 @@ QGroupBox {
     border-radius: 5px;
     margin-top: 10px;
     padding-top: 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
     padding: 0 5px;
-    color: #212121;
+    color: #000000;
 }
 
 QTabWidget::pane {
@@ -99,7 +99,7 @@ QTabBar::tab {
     background-color: #e0e0e0;
     border: 1px solid #bdbdbd;
     padding: 5px 10px;
-    color: #212121;
+    color: #000000;
 }
 
 QTabBar::tab:selected {
@@ -142,7 +142,7 @@ QSlider::handle:horizontal:hover {
 }
 
 QCheckBox {
-    color: #212121;
+    color: #000000;
 }
 
 QCheckBox::indicator {
@@ -209,13 +209,13 @@ QToolButton:hover {
 
 DARK_THEME = """
 QWidget {
-    background-color: #2b2b2b;
-    color: #e0e0e0;
+    background-color: #000000;
+    color: #ffffff;
     font-family: Arial, sans-serif;
 }
 
 QMainWindow {
-    background-color: #1e1e1e;
+    background-color: #000000;
 }
 
 QPushButton {
@@ -223,7 +223,7 @@ QPushButton {
     border: 1px solid #555555;
     border-radius: 3px;
     padding: 5px 10px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QPushButton:hover {
@@ -237,15 +237,15 @@ QPushButton:pressed {
 
 QPushButton:disabled {
     background-color: #333333;
-    color: #666666;
+    color: #8a8a8a;
 }
 
 QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
-    background-color: #1e1e1e;
+    background-color: #000000;
     border: 1px solid #555555;
     border-radius: 3px;
     padding: 3px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
@@ -253,11 +253,11 @@ QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
 }
 
 QComboBox {
-    background-color: #1e1e1e;
+    background-color: #000000;
     border: 1px solid #555555;
     border-radius: 3px;
     padding: 3px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QComboBox:hover {
@@ -269,13 +269,13 @@ QComboBox::drop-down {
 }
 
 QComboBox QAbstractItemView {
-    background-color: #2b2b2b;
+    background-color: #000000;
     selection-background-color: #4a4a4a;
-    selection-color: #e0e0e0;
+    selection-color: #ffffff;
 }
 
 QLabel {
-    color: #e0e0e0;
+    color: #ffffff;
     background-color: transparent;
 }
 
@@ -284,31 +284,31 @@ QGroupBox {
     border-radius: 5px;
     margin-top: 10px;
     padding-top: 10px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
     padding: 0 5px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QTabWidget::pane {
     border: 1px solid #555555;
-    background-color: #1e1e1e;
+    background-color: #000000;
 }
 
 QTabBar::tab {
     background-color: #3c3c3c;
     border: 1px solid #555555;
     padding: 5px 10px;
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QTabBar::tab:selected {
-    background-color: #1e1e1e;
-    border-bottom-color: #1e1e1e;
+    background-color: #000000;
+    border-bottom-color: #000000;
 }
 
 QTabBar::tab:hover {
@@ -319,8 +319,8 @@ QProgressBar {
     border: 1px solid #555555;
     border-radius: 3px;
     text-align: center;
-    background-color: #1e1e1e;
-    color: #e0e0e0;
+    background-color: #000000;
+    color: #ffffff;
 }
 
 QProgressBar::chunk {
@@ -347,7 +347,7 @@ QSlider::handle:horizontal:hover {
 }
 
 QCheckBox {
-    color: #e0e0e0;
+    color: #ffffff;
 }
 
 QCheckBox::indicator {
@@ -355,7 +355,7 @@ QCheckBox::indicator {
     height: 16px;
     border: 1px solid #555555;
     border-radius: 3px;
-    background-color: #1e1e1e;
+    background-color: #000000;
 }
 
 QCheckBox::indicator:checked {
@@ -364,7 +364,7 @@ QCheckBox::indicator:checked {
 }
 
 QScrollBar:vertical {
-    background-color: #2b2b2b;
+    background-color: #000000;
     width: 12px;
     border: none;
 }
@@ -380,7 +380,7 @@ QScrollBar::handle:vertical:hover {
 }
 
 QScrollBar:horizontal {
-    background-color: #2b2b2b;
+    background-color: #000000;
     height: 12px;
     border: none;
 }
