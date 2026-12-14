@@ -10045,6 +10045,10 @@ class TomoGUI(QWidget):
         "#6c3483": ("#4a148c", "#ce93d8"),
         "#8e44ad": ("#4a148c", "#ce93d8"),
         "magenta": ("#880e4f", "#ff80ab"),
+        "#c62828": ("#b71c1c", "#ff6b6b"),
+        "#26a69a": ("#00695c", "#64ffda"),
+        "#ff8c00": ("#e65100", "#ffb74d"),
+        "#666": ("#333333", "#c0c0c0"),
     }
     _LOG_COLOR_RE = __import__("re").compile(r'color:\s*([#\w]+)\s*;')
 
@@ -10060,8 +10064,28 @@ class TomoGUI(QWidget):
             return f"color:{pair[1] if dark else pair[0]};" if pair else m.group(0)
         return self._LOG_COLOR_RE.sub(sub, text)
 
+    def _restyle_accents(self, theme_name):
+        """Buttons / check boxes / labels that set their own text colour get
+        a version of it readable on the theme's background."""
+        dark = theme_name == "dark"
+        for w in self.findChildren((QPushButton, QCheckBox, QLabel)):
+            css = w.property("_tg_css")
+            if css is None:
+                css = w.styleSheet()
+                if "color:" not in css.replace(" ", ""):
+                    continue
+                w.setProperty("_tg_css", css)
+            def sub(m):
+                pair = self._LOG_COLORS.get(m.group(1).lower())
+                return f"color:{pair[1] if dark else pair[0]};" if pair else m.group(0)
+            # only text colour, not border / background colours
+            w.setStyleSheet(self._ACCENT_RE.sub(sub, css))
+
+    _ACCENT_RE = __import__("re").compile(r'(?<![-\w])color:\s*([#\w]+)\s*;')
+
     def _on_theme_changed(self, theme_name):
         """Callback when theme changes - update UI elements"""
+        self._restyle_accents(theme_name)
         if hasattr(self, 'claude'):
             self.claude.apply_theme()
         # Update theme toggle button icon
