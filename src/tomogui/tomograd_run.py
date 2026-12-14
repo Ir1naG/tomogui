@@ -27,20 +27,33 @@ import sys
 import time
 
 
-def _log(msg: str) -> None:
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} - {msg}", file=sys.stderr, flush=True)
+# TomoCuPy's console colours (TomoGUI colours its log from them): INFO green, WARNING yellow, ERROR red
+_COLORS = {"INFO": "\033[92m", "WARNING": "\033[33m", "ERROR": "\033[91m"}
+
+
+def _color_on() -> bool:
+    v = os.environ.get("TOMOGRAD_LOG_COLOR")
+    if v is not None:
+        return v.strip().lower() not in ("0", "false", "no", "off", "")
+    return not os.environ.get("NO_COLOR") and sys.stderr.isatty()
+
+
+def _log(msg: str, level: str = "INFO") -> None:
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} - {level} - {msg}"
+    c = _COLORS.get(level)
+    print(f"{c}{line}\033[0m" if c and _color_on() else line, file=sys.stderr, flush=True)
 
 
 def _fail(err, code=None) -> int:
     if isinstance(err, dict):
         e = err.get("error", err)
-        _log(f"ERROR {e.get('code', '')}: {e.get('message')}")
+        _log(f"{e.get('code', '')}: {e.get('message')}", "ERROR")
         if e.get("hint"):
-            _log(f"hint: {e.get('hint')}")
+            _log(f"hint: {e.get('hint')}", "WARNING")
         for line in (e.get("details") or {}).get("log_tail", [])[-10:] if isinstance(e.get("details"), dict) else []:
-            _log(f"  {line}")
+            _log(f"  {line}", "ERROR")
         return int(code or e.get("exit_code") or 5)
-    _log(f"ERROR: {err}")
+    _log(str(err), "ERROR")
     return int(code or 5)
 
 
@@ -138,11 +151,15 @@ def _entropy_sharpness(img):
 
 def main(argv=None) -> int:
     args, unknown = build_parser().parse_known_args(argv)
+    # TomoGUI reads the runner's output through a pipe: keep TomoCuPy-style colour codes on (here and in the
+    # exec'd `tomograd recon`); TOMOGRAD_LOG_COLOR=0 or NO_COLOR turn them off
+    if "TOMOGRAD_LOG_COLOR" not in os.environ and not os.environ.get("NO_COLOR"):
+        os.environ["TOMOGRAD_LOG_COLOR"] = "1"
     if unknown:
         flags = sorted({u for u in unknown if u.startswith("--")})
         if flags:
             _log("ignored (TomoCuPy flags without meaning in tomograd mode; set the tomograd tabs instead): "
-                 + " ".join(flags))
+                 + " ".join(flags), "WARNING")
     if "--tomograd-config-error" in unknown:
         return _fail("the tomograd tabs contain values that cannot be parsed (see the TomoGUI log)", 2)
     try:
@@ -246,7 +263,7 @@ def main(argv=None) -> int:
         shutil.rmtree(tmp_root, ignore_errors=True)
         _rm(marker)
         for wmsg in r.get("warnings") or []:
-            _log(f"warning: {wmsg}")
+            _log(str(wmsg), "WARNING")
         _log(f"try done: {len(r['centers']) * len(r['stacks'])} slice(s) in {stem} ({time.time() - t0:.1f} s)")
         if best is not None:
             with open(os.path.join(stem, "center_of_rotation.txt"), "w") as fh:
@@ -286,11 +303,11 @@ def main(argv=None) -> int:
     if not v.get("ok"):
         return _fail(v)
     for w in v.get("warnings") or []:
-        _log(f"warning: {w}")
+        _log(str(w), "WARNING")
     errs = list(v.get("errors") or []) + list(v.get("safety_errors") or [])
     if errs:
         for e in errs:
-            _log(f"config error: {e}")
+            _log(f"config error: {e}", "ERROR")
         return 2
     est = tools.estimate_resources(cfg)
     _log("estimate: " + TB.format_estimate(est).replace("\n", " | "))
