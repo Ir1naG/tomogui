@@ -150,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="'ai' (try): pick the sharpest candidate (tomograd has no AI model; "
                         "histogram-entropy sharpness) and write center_of_rotation.txt")
     p.add_argument("--center-search-width", type=float, default=50.0)
+    p.add_argument("--center-method", default="cpr", choices=["cpr", "vo", "pc"],
+                   help="tomograd find_center method of the automatic COR (--rotation-axis-auto auto)")
     p.add_argument("--center-search-step", type=float, default=0.5)
     p.add_argument("--nsino", default="0.5")
     p.add_argument("--start-row", type=int, default=0)
@@ -247,7 +249,7 @@ def main(argv=None) -> int:
     center = None if args.rotation_axis < 0 else float(args.rotation_axis)
 
     def auto_center(cfg, row=None):
-        kw = dict(method="vo", config=cfg)
+        kw = dict(method=args.center_method, config=cfg)
         if row is not None:
             kw["row"] = row
         r = tools.find_center(path, **kw)

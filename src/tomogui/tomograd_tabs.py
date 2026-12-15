@@ -58,7 +58,12 @@ GEOM_TYPE_KEYS = {
     "geometry.sod_mm": {"cone"}, "geometry.sdd_mm": {"cone"}, "geometry.source_offset_mm": {"cone"},
     "geometry.vectors_file": {"vector"}, "geometry.vectors_unit": {"vector"}, "geometry.beam": {"vector"},
 }
-TRY_DEFAULTS = {"center_search_width": 50.0, "center_search_step": 0.5, "nsino": "0.5"}
+TRY_DEFAULTS = {"center_search_width": 50.0, "center_search_step": 0.5, "nsino": "0.5", "center_method": "cpr"}
+# automatic centre methods offered (tomograd find_center); the first is the default
+CENTER_METHODS = [("cpr", "conjugate-ray prediction: robust to rings, local tomography, phase contrast, "
+                          "off-centre 360 degree axes"),
+                  ("vo", "Vo et al. 2014 Fourier double-wedge metric"),
+                  ("pc", "phase correlation of the 0 and 180 degree projections")]
 
 
 def _scaled(v: Any, f: float) -> Any:
@@ -510,11 +515,19 @@ class TomogradPanel:
         box = QGroupBox("Rotation centre (the value is the COR field on the Main tab)")
         g = QVBoxLayout(box)
         r1 = QHBoxLayout()
-        self.fc_btn = QPushButton("Find centre (vo + pc)")
-        self.fc_btn.setToolTip("tomograd find_center: Vo's method, cross-checked with phase "
+        self.fc_btn = QPushButton("Find centre")
+        self.fc_btn.setToolTip("tomograd find_center with the selected method, cross-checked with phase "
                                "correlation and repeated on several rows (tilt check)")
         self.fc_btn.clicked.connect(self.find_center)
         r1.addWidget(self.fc_btn)
+        self.fc_method = QComboBox()
+        for m, tip in CENTER_METHODS:
+            self.fc_method.addItem(m, m)
+            self.fc_method.setItemData(self.fc_method.count() - 1, tip, Qt.ToolTipRole)
+        self.fc_method.setToolTip("centre method of Find centre and of the automatic COR (Try / Full with "
+                                  "COR 'auto'): cpr = conjugate-ray prediction (default), vo = Vo et al. "
+                                  "2014, pc = 0/180 phase correlation")
+        r1.addWidget(self.fc_method)
         r1.addWidget(QLabel("row"))
         self.fc_row = QSpinBox()
         self.fc_row.setRange(-1, 100000)
@@ -591,11 +604,15 @@ class TomogradPanel:
         self.try_width.setValue(float(d.get("center_search_width", TRY_DEFAULTS["center_search_width"])))
         self.try_step.setValue(float(d.get("center_search_step", TRY_DEFAULTS["center_search_step"])))
         self.try_nsino.setText(str(d.get("nsino", TRY_DEFAULTS["nsino"])))
+        if hasattr(self, "fc_method"):
+            i = self.fc_method.findData(d.get("center_method", TRY_DEFAULTS.get("center_method", "cpr")))
+            self.fc_method.setCurrentIndex(max(i, 0))
 
     def try_settings(self) -> Dict[str, Any]:
         return {"center_search_width": self.try_width.value(),
                 "center_search_step": self.try_step.value(),
-                "nsino": self.try_nsino.text().strip() or "0.5"}
+                "nsino": self.try_nsino.text().strip() or "0.5",
+                "center_method": self.fc_method.currentData() or "cpr"}
 
     def _update_geometry_visibility(self, *_):
         gt = self.fields["geometry.type"].get()
@@ -625,7 +642,7 @@ class TomogradPanel:
         cfg = self._tool_config(f)
         if cfg is None:
             return
-        kw = dict(method="vo", config=cfg, device=self.host.device())
+        kw = dict(method=self.fc_method.currentData() or "cpr", config=cfg, device=self.host.device())
         if self.fc_row.value() >= 0:
             kw["row"] = self.fc_row.value()
         rng = self.fc_range.text().strip()
@@ -1008,7 +1025,8 @@ class TomogradPanel:
         t = self.try_settings()
         args = ["--tomograd-config", path,
                 "--center-search-width", str(t["center_search_width"]),
-                "--center-search-step", str(t["center_search_step"])]
+                "--center-search-step", str(t["center_search_step"]),
+                "--center-method", str(t.get("center_method", "cpr"))]
         auto = getattr(self.host, "auto_nsino", None)
         if not (auto and auto()):          # Main-tab "Auto nsino" injects --nsino itself
             args += ["--nsino", str(t["nsino"])]
