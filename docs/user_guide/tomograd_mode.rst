@@ -116,7 +116,8 @@ Phase
    joint reconstruction) is available from tomograd's Python API only.
 
 Geometry
-   **Find centre (vo + pc)**: Vo's method, cross-checked by phase correlation and
+   **Find centre** with the method chosen next to it: ``cpr`` (conjugate-ray
+   prediction, default), ``vo`` or ``pc``; cross-checked by phase correlation and
    repeated on several rows; shows the centre, the confidence (high / medium /
    low, colour-coded), the per-row centres and a tilt warning when they differ.
    **Use as COR** copies it into the Try COR field and the file's COR column.
@@ -176,7 +177,11 @@ values of the tabs, written to ``<Recon Folder>/tomograd_configs/``):
   with tomograd's ``center_sweep`` (the real pipeline, phase retrieval and ring
   removal included) and writes TomoCuPy-named TIFFs
   ``try_center/<scan>/recon_slice<row>_center<c>.tiff``, so **View Try** works
-  as before. *Auto nsino* is honoured. With **AI Reco**, tomograd has no AI
+  as before. *Auto nsino* is honoured. With the COR method ``auto`` the
+  centre comes from tomograd ``find_center`` with the Geometry-tab method.
+  **Auto COR** (Main tab, next to *Auto nsino*): clicking a file computes its
+  centre in the background (a few seconds) at the *Auto nsino* row and fills
+  the Try COR and the file's COR column, colour-coded by confidence. With **AI Reco**, tomograd has no AI
   model: the sharpest candidate (lowest histogram entropy) is written to
   ``center_of_rotation.txt`` and Full continues with it.
 * **Full** completes the config per file with tomograd's ``default_config``

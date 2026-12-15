@@ -604,6 +604,18 @@ class TomoGUI(QWidget):
             "if no sample is found the default (0.5) is kept."
         )
         single_ops.addWidget(self.auto_nsino_box)
+        self.auto_cor_box = QCheckBox("Auto COR")
+        self.auto_cor_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_cor_box.setChecked(False)
+        self.auto_cor_box.setToolTip(
+            "Compute the rotation centre automatically when a file is clicked "
+            "(tomograd find_center, method of the Geometry tab, cpr by default), "
+            "at the slice Auto nsino points to (middle row otherwise). Runs in the "
+            "background (a few seconds) and fills the Try COR and the file's COR "
+            "column. Needs tomograd in this environment.")
+        self.auto_cor_box.toggled.connect(
+            lambda on: on and self.highlight_scan and self._auto_cor(self.highlight_scan))
+        single_ops.addWidget(self.auto_cor_box)
         single_ops.addStretch(1)
         clear_log_btn = QPushButton(" Clear Log ")
         clear_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -4479,6 +4491,91 @@ class TomoGUI(QWidget):
         # Load saved params for newly selected dataset only when NOT batch-processing
         if not self._batch_active:
             self._load_scan_params(self.highlight_scan)
+        box = getattr(self, "auto_cor_box", None)
+        if box is not None and box.isChecked() and not self._batch_active:
+            self._auto_cor(self.highlight_scan)
+
+    def _auto_cor(self, path):
+        """Auto COR: tomograd find_center in a background thread at the Auto
+        nsino row; the result goes into the Try COR and the file's COR cell."""
+        panel = getattr(self, "tg_panel", None)
+        if panel is None:
+            self.log_output.append('<span style="color:orange;">Auto COR needs tomograd in this '
+                                   'environment (tomograd mode)</span>')
+            return
+        if not path or not os.path.exists(path):
+            return
+        cfg = panel._tool_config(path)
+        if cfg is None:
+            return
+        method = panel.fc_method.currentData() if hasattr(panel, "fc_method") else "cpr"
+        use_nsino = bool(getattr(self, "auto_nsino_box", None) and self.auto_nsino_box.isChecked())
+        try:
+            device = panel.host.device()
+        except Exception:
+            device = None
+        cache = self.__dict__.setdefault("_auto_nsino_cache", {})
+        self._auto_cor_pending = path
+        self.log_output.append(f'Auto COR: {os.path.basename(path)} ({method}) ...')
+
+        def job():
+            from .tomograd_backend import tools as _tools
+            import h5py
+            row, ns = None, None
+            if use_nsino:
+                try:
+                    key = (os.path.normpath(path), os.path.getmtime(path))
+                    if key not in cache:
+                        cache[key] = nsino_from_projections(path)
+                    ns = cache[key]
+                except Exception:
+                    ns = None
+            if ns is not None:
+                with h5py.File(path, "r", locking=False) as f:
+                    nr = int(f["/exchange/data"].shape[1])
+                row = int(round(float(ns) * (nr - 1)))
+            kw = dict(method=method, config=cfg)
+            if device:
+                kw["device"] = device
+            if row is not None:
+                kw["row"] = row
+            r = _tools().find_center(path, **kw)
+            r["_row"], r["_nsino"] = row, ns
+            return r
+
+        panel._run(job, done=lambda r, p=path: self._auto_cor_done(p, r))
+
+    def _auto_cor_done(self, path, r):
+        base = os.path.basename(path)
+        if not r.get("ok"):
+            e = r.get("error", {})
+            if str(e.get("message", "")).startswith("no angles"):
+                self.log_output.append(f'<span style="color:darkorange;">Auto COR {base}: no rotation angles '
+                                       f'in the file (not a tomography scan)</span>')
+            else:
+                self.log_output.append(f'<span style="color:red;">Auto COR {base}: {e.get("message")} '
+                                       f'({e.get("hint", "")})</span>')
+            return
+        c = round(float(r["center"]), 2)
+        conf = r.get("confidence", "?")
+        where = (f'row {r["_row"]} (Auto nsino {r["_nsino"]})' if r.get("_row") is not None
+                 else "middle rows")
+        color = {"high": "green", "medium": "darkorange"}.get(conf, "red")
+        self.log_output.append(f'<span style="color:{color};">Auto COR {base}: {c:.2f} px at {where}, '
+                               f'confidence {conf}</span>')
+        # the file's COR cell (whichever row it is now), and the Try bar if it is still selected
+        row = self._find_row_by_filepath(path)
+        if row is not None:
+            w = self.batch_file_main_table.cellWidget(row, 2)
+            if w is not None and hasattr(w, "setText"):
+                w.setText(f"{c:.2f}")
+        if self.highlight_scan == path:
+            self.cor_input.setText(f"{c:.2f}")
+            try:
+                self.cor_method_box.setCurrentText("manual")
+                self.cor_full_method.setCurrentText("manual")
+            except Exception:
+                pass
 
     def load_config(self):
         dialog = QFileDialog(self)
