@@ -755,9 +755,11 @@ class TomogradPanel:
     # -- Output ------------------------------------------------------------
     def _build_output_extras(self):
         v = self._tab("Output")
-        self.overwrite_box = QCheckBox("Overwrite existing outputs (asks for confirmation)")
-        self.overwrite_box.setToolTip("Off: a Full reconstruction refuses to replace an existing output "
-                                      "volume. Not saved with the parameters.")
+        self.overwrite_box = QCheckBox("Overwrite existing outputs (as TomoCuPy does)")
+        self.overwrite_box.setToolTip("On (default, as in TomoCuPy mode): Full replaces the existing "
+                                      "reconstruction of the scan. Off: Full refuses to replace it. "
+                                      "The raw data are never touched. Not saved with the parameters.")
+        self.overwrite_box.setChecked(True)
         self.overwrite_box.toggled.connect(self._confirm_overwrite)
         v.addWidget(self.overwrite_box)
         lab = QLabel("Full writes &lt;Recon Folder&gt;/&lt;scan&gt;_rec.h5 (/exchange/data; hdf5), "

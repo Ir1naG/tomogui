@@ -144,7 +144,8 @@ Output
    format (hdf5 default, zarr / ome-zarr, tiff), dtype (float16 default; use
    float32 for quantitative work), compression, orientation (``tomocupy`` flips
    y like TomoCuPy volumes), pyramid levels. **Overwrite existing outputs** is
-   off by default; enabling it asks for confirmation and is never saved.
+   on by default, as in TomoCuPy mode (untick it to protect existing volumes;
+   re-enabling it asks for confirmation); it is never saved.
 
 Run
    runtime options (devices, memory fraction / limits, threads, log level),
@@ -185,8 +186,8 @@ values of the tabs, written to ``<Recon Folder>/tomograd_configs/``):
   kills it). The volume goes to ``<scan>_rec.h5`` (``/exchange/data``),
   ``<scan>_rec.zarr`` or ``<scan>_rec/`` (tiff), where **View Full** finds it
   (the viewer now also reads zarr / OME-Zarr volumes). *Auto rows* and the
-  ``input.rows`` field select the slices. An existing output is not replaced
-  unless *Overwrite existing outputs* is ticked.
+  ``input.rows`` field select the slices. An existing output is replaced (as
+  TomoCuPy does) unless *Overwrite existing outputs* is unticked.
 * **Batch** runs the same configuration for every selected file, sequentially
   per GPU as for TomoCuPy, each with the COR of its row.
 
