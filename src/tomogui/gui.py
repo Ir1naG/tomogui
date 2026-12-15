@@ -4551,7 +4551,7 @@ class TomoGUI(QWidget):
             return False
         if not path or not os.path.exists(path):
             return False
-        cfg = panel._tool_config(path)
+        cfg = panel.center_config(path)
         if cfg is None:
             return False
         method = panel.fc_method.currentData() if hasattr(panel, "fc_method") else "cpr"

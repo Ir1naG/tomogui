@@ -315,7 +315,28 @@ class ToolWorker(QThread):
             r = self.fn(*self.a, **self.kw)
         except Exception as e:                      # tools never raise; be safe anyway
             r = {"ok": False, "error": {"code": "runtime_error", "message": str(e), "hint": ""}}
+        finally:
+            _release_gpu_memory()
         self.done.emit(r)
+
+
+def _release_gpu_memory():
+    """Give the GPU memory cached by PyTorch back to the driver after an in-GUI tomograd call: the
+    reconstructions run as separate processes on the same GPU and otherwise find it full (TomoGUI held
+    ~32 GB after an Auto COR with Paganin)."""
+    try:
+        import gc
+        import sys as _sys
+        torch = _sys.modules.get("torch")
+        if torch is None or not torch.cuda.is_available():
+            return
+        gc.collect()
+        for i in range(torch.cuda.device_count()):
+            if torch.cuda.memory_reserved(i) > 0:      # only GPUs this process used (no new contexts)
+                with torch.cuda.device(i):
+                    torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -634,12 +655,21 @@ class TomogradPanel:
             self.host.log(f"<span style='color:red;'>tomograd config: {e}</span>")
             return None
 
+    def center_config(self, f: str) -> Optional[Dict[str, Any]]:
+        """Config for centre finding: as the tabs, but without phase retrieval. A strong Paganin filter smooths
+        away the detail the centre metrics compare (scan with 3.5 m / delta_beta 1000: cpr 2137 px instead of
+        1686 px) and, with a halo of the whole detector, reads every projection in full (24 s instead of 2 s)."""
+        cfg = self._tool_config(f)
+        if cfg is not None:
+            cfg.setdefault("preprocessing", {})["phase_retrieval"] = {"method": "none", "params": {}}
+        return cfg
+
     def find_center(self):
         f = self.host.current_file()
         if not f:
             self.host.log("tomograd: select a file first")
             return
-        cfg = self._tool_config(f)
+        cfg = self.center_config(f)
         if cfg is None:
             return
         kw = dict(method=self.fc_method.currentData() or "cpr", config=cfg, device=self.host.device())

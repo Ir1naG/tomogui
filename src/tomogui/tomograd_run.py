@@ -249,6 +249,9 @@ def main(argv=None) -> int:
     center = None if args.rotation_axis < 0 else float(args.rotation_axis)
 
     def auto_center(cfg, row=None):
+        import copy
+        cfg = copy.deepcopy(cfg)        # centre finding without phase retrieval (see TomogradPanel.center_config)
+        cfg.setdefault("preprocessing", {})["phase_retrieval"] = {"method": "none", "params": {}}
         kw = dict(method=args.center_method, config=cfg)
         if row is not None:
             kw["row"] = row
