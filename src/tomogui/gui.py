@@ -616,6 +616,14 @@ class TomoGUI(QWidget):
         self.auto_cor_box.toggled.connect(
             lambda on: on and self.highlight_scan and self._auto_cor(self.highlight_scan))
         single_ops.addWidget(self.auto_cor_box)
+        auto_cor_sel_btn = QPushButton(" Auto COR selected ")
+        auto_cor_sel_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        auto_cor_sel_btn.setToolTip(
+            "Compute the rotation centre (as Auto COR) for every ticked file whose "
+            "COR column is empty, one after the other in the background. Files "
+            "that already have a COR are kept; clear the cell to recompute.")
+        auto_cor_sel_btn.clicked.connect(self._auto_cor_selected)
+        single_ops.addWidget(auto_cor_sel_btn)
         single_ops.addStretch(1)
         clear_log_btn = QPushButton(" Clear Log ")
         clear_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -4495,19 +4503,57 @@ class TomoGUI(QWidget):
         if box is not None and box.isChecked() and not self._batch_active:
             self._auto_cor(self.highlight_scan)
 
-    def _auto_cor(self, path):
+    def _row_cor_text(self, path):
+        row = self._find_row_by_filepath(path)
+        if row is None:
+            return ""
+        w = self.batch_file_main_table.cellWidget(row, 2)
+        try:
+            return w.text().strip() if w is not None else ""
+        except Exception:
+            return ""
+
+    def _auto_cor_selected(self):
+        """Auto COR for every ticked file with an empty COR cell, sequentially."""
+        files = [fi['path'] for fi in self.batch_file_main_list
+                 if fi.get('checkbox') is not None and fi['checkbox'].isChecked()]
+        todo = [f for f in files if not self._row_cor_text(f)]
+        kept = len(files) - len(todo)
+        if not files:
+            self.log_output.append('<span style="color:orange;">Auto COR selected: no file ticked</span>')
+            return
+        self.log_output.append(f'Auto COR selected: {len(todo)} file(s) to compute'
+                               + (f', {kept} already have a COR (kept)' if kept else ''))
+        self._auto_cor_queue = list(todo)
+        self._auto_cor_next()
+
+    def _auto_cor_next(self):
+        q = getattr(self, "_auto_cor_queue", None)
+        while q:
+            path = q.pop(0)
+            if self._auto_cor(path, chained=True):
+                return
+        if q is not None and getattr(self, "_auto_cor_queue_active", False):
+            self.log_output.append('<span style="color:green;">Auto COR selected: done</span>')
+        self._auto_cor_queue_active = False
+
+    def _auto_cor(self, path, chained=False):
         """Auto COR: tomograd find_center in a background thread at the Auto
-        nsino row; the result goes into the Try COR and the file's COR cell."""
+        nsino row; the result goes into the Try COR and the file's COR cell.
+        A file whose COR cell already holds a value is skipped (clear the cell
+        to recompute). Returns True when a computation was started."""
+        if not chained and self._row_cor_text(path):
+            return False
         panel = getattr(self, "tg_panel", None)
         if panel is None:
             self.log_output.append('<span style="color:orange;">Auto COR needs tomograd in this '
                                    'environment (tomograd mode)</span>')
-            return
+            return False
         if not path or not os.path.exists(path):
-            return
+            return False
         cfg = panel._tool_config(path)
         if cfg is None:
-            return
+            return False
         method = panel.fc_method.currentData() if hasattr(panel, "fc_method") else "cpr"
         use_nsino = bool(getattr(self, "auto_nsino_box", None) and self.auto_nsino_box.isChecked())
         try:
@@ -4543,9 +4589,19 @@ class TomoGUI(QWidget):
             r["_row"], r["_nsino"] = row, ns
             return r
 
-        panel._run(job, done=lambda r, p=path: self._auto_cor_done(p, r))
+        if chained:
+            self._auto_cor_queue_active = True
+        panel._run(job, done=lambda r, p=path, ch=chained: self._auto_cor_done(p, r, ch))
+        return True
 
-    def _auto_cor_done(self, path, r):
+    def _auto_cor_done(self, path, r, chained=False):
+        try:
+            self._auto_cor_apply(path, r)
+        finally:
+            if chained:
+                self._auto_cor_next()
+
+    def _auto_cor_apply(self, path, r):
         base = os.path.basename(path)
         if not r.get("ok"):
             e = r.get("error", {})

@@ -181,7 +181,10 @@ values of the tabs, written to ``<Recon Folder>/tomograd_configs/``):
   centre comes from tomograd ``find_center`` with the Geometry-tab method.
   **Auto COR** (Main tab, next to *Auto nsino*): clicking a file computes its
   centre in the background (a few seconds) at the *Auto nsino* row and fills
-  the Try COR and the file's COR column, colour-coded by confidence. With **AI Reco**, tomograd has no AI
+  the Try COR and the file's COR column, colour-coded by confidence. A file
+  whose COR column already holds a value is not recomputed (clear the cell to
+  recompute). **Auto COR selected** does the same for every ticked file with an
+  empty COR column, one after the other. With **AI Reco**, tomograd has no AI
   model: the sharpest candidate (lowest histogram entropy) is written to
   ``center_of_rotation.txt`` and Full continues with it.
 * **Full** completes the config per file with tomograd's ``default_config``
