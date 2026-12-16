@@ -4120,7 +4120,16 @@ class TomoGUI(QWidget):
             if "tomocupy_exe" in params:
                 self.tomocupy_exe_input.setText(params.get("tomocupy_exe") or "")
             if "tomograd" in params and getattr(self, "tg_panel", None) is not None:
-                self.tg_panel.set_state(params.get("tomograd") or {})
+                if self._tg_mode() and self.tg_panel.edited_since_load():
+                    # values typed since the last file switch apply to the file selected now: restoring the
+                    # file's saved values silently dropped them (e.g. a vectors file typed while another scan
+                    # was selected -> "geometry.type vector needs geometry.vectors_file")
+                    self.log_output.append(
+                        '<span style="color:darkorange;">tomograd: kept the settings you edited (the ones saved '
+                        f'with {os.path.basename(self.highlight_scan or "")} were not loaded)</span>')
+                    self.tg_panel.mark_loaded()
+                else:
+                    self.tg_panel.set_state(params.get("tomograd") or {})
             for tab_key, widget_dict in [
                 ("params",      self.param_widgets),
                 ("bhard",       self.bhard_widgets),

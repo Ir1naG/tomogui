@@ -1698,6 +1698,15 @@ class TomogradPanel:
         state = state or {}
         self.set_from_config(TB.expand(state.get("overrides") or {}))
         self._set_try(state.get("try") or TRY_DEFAULTS)
+        self.mark_loaded()
+
+    def mark_loaded(self):
+        """The current values are the reference for :meth:`edited_since_load`."""
+        self._loaded_ov = self.overrides_checked()[0]
+
+    def edited_since_load(self) -> bool:
+        """True when the user changed a value since the last :meth:`set_state` / :meth:`mark_loaded`."""
+        return self.overrides_checked()[0] != getattr(self, "_loaded_ov", {})
 
     # ------------------------------------------------------------ runner
     def write_runner_config(self) -> Optional[str]:

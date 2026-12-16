@@ -866,3 +866,58 @@ def test_number_lists_get_a_validated_line_edit(app, monkeypatch):
     assert errs and "geometry.vector" in errs[0] and "12" in errs[0]
     assert p.fields["geometry.detector_offset_px"].spec.kind == "numbers"
     assert p.fields["input.rows"].spec.item_type == "integer"
+
+
+def test_vectors_file_survives_selecting_the_scan(app, synth, tmp_path, monkeypatch):
+    """Root cause of 'geometry.type vector needs geometry.vectors_file' with a file given: selecting a scan
+    restored the tomograd values saved with that scan (from an earlier attempt without the file) over what the
+    user had just typed. Edited values now apply to the scan selected next, and reach the runner config."""
+    import shutil
+    import h5py
+    import numpy as np
+    import yaml
+    from PyQt5.QtWidgets import QMessageBox
+    from tomograd.geometry.vector import VectorGeometry
+    from tomogui.gui import TomoGUI
+    data = tmp_path / "data"
+    data.mkdir()
+    for n in ("scanA.h5", "scanB.h5"):
+        shutil.copy(synth, data / n)
+    with h5py.File(synth, "r") as fh:
+        th = fh["/exchange/theta"][:]
+    vec = tmp_path / "vec.npy"
+    np.save(vec, VectorGeometry.laminography(np.deg2rad(th), 8, 96, lamino_angle=0.0, axis_roll=0.0,
+                                             rotation_center=49.0, align_volume=False).to_astra()[1])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    g = TomoGUI()
+    g.recon_backend_box.setCurrentText("tomograd")
+    g.data_path.setText(str(data))
+    g.refresh_main_table()
+    cmds = []
+    monkeypatch.setattr(g, "run_command_live", lambda cmd, **kw: cmds.append(cmd) or None)
+    monkeypatch.setattr(g, "_check_gpu_vram", lambda *a, **k: True)
+    names = [g.batch_file_main_table.item(r, 1).text() for r in range(g.batch_file_main_table.rowCount())]
+    rA, rB = names.index("scanA.h5"), names.index("scanB.h5")
+    P = g.tg_panel
+    g.on_table_row_clicked(rB, 1)
+    P.fields["geometry.type"].set("vector")                  # first attempt on B: no vectors file
+    for fi in g.batch_file_main_list:
+        fi["cor_input"].setText("49")
+    assert g.full_reconstruction() is False and not cmds     # preflight: not started
+    g.on_table_row_clicked(rA, 1)
+    P.fields["geometry.vectors_file"].widget.setText(str(vec))
+    g.on_table_row_clicked(rB, 1)                            # select B to run it
+    assert P.fields["geometry.vectors_file"].widget.text() == str(vec)
+    g.full_reconstruction()                                  # preflight passes; the launch goes to `cmds`
+    assert cmds, g.log_output.toPlainText()[-1500:]
+    c = cmds[-1]
+    part = yaml.safe_load(open(c[c.index("--tomograd-config") + 1]))
+    assert part["geometry"] == {"type": "vector", "vectors_file": str(vec)}
+    # browsing without edits still restores each scan's own values
+    g.on_table_row_clicked(rA, 1)
+    P.fields["geometry.type"].set("parallel")
+    g.on_table_row_clicked(rB, 1)                            # edit carried to B ...
+    g.on_table_row_clicked(rA, 1)
+    g.on_table_row_clicked(rB, 1)                            # ... and no edit since: B's saved values
+    assert P.fields["geometry.type"].get() == "parallel"
+    P.shutdown()
