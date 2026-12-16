@@ -150,10 +150,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="'ai' (try): pick the sharpest candidate (tomograd has no AI model; "
                         "histogram-entropy sharpness) and write center_of_rotation.txt")
     p.add_argument("--center-search-width", type=float, default=50.0)
-    p.add_argument("--center-method", default="cpr", choices=["cpr", "vo", "pc"],
+    p.add_argument("--center-method", default="cpr", choices=["cpr", "vo", "pc", "sweep"],
                    help="tomograd find_center method of the automatic COR (--rotation-axis-auto auto)")
     p.add_argument("--center-search-step", type=float, default=0.5)
     p.add_argument("--nsino", default="0.5")
+    p.add_argument("--auto-nsino", action="store_true",
+                   help="try: slice at the row with the most sample (0 and 90 degree projections; TomoGUI's "
+                        "Auto nsino); --nsino is the fallback")
+    p.add_argument("--auto-rows", action="store_true",
+                   help="full: rows around the sample from the first projection (TomoGUI's Auto rows), unless "
+                        "rows are given or the geometry is not parallel")
     p.add_argument("--start-row", type=int, default=0)
     p.add_argument("--end-row", type=int, default=-1)
     p.add_argument("--out-path-name", default=None, help="output stem (TomoCuPy semantics)")
@@ -250,7 +256,7 @@ def main(argv=None) -> int:
 
     def auto_center(cfg, row=None):
         import copy
-        cfg = copy.deepcopy(cfg)        # centre finding without phase retrieval (see TomogradPanel.center_config)
+        cfg = copy.deepcopy(cfg)        # centre finding without phase retrieval (see tomograd_call._config)
         cfg.setdefault("preprocessing", {})["phase_retrieval"] = {"method": "none", "params": {}}
         kw = dict(method=args.center_method, config=cfg)
         if row is not None:
@@ -269,7 +275,18 @@ def main(argv=None) -> int:
             cfg = _config_for(tools, TB, path, os.path.join(stem, "unused.h5"), partial)
         except RuntimeError as e:
             return _fail(e.args[0] if e.args and isinstance(e.args[0], dict) else str(e), 2)
-        rows = sorted({min(n_rows - 1, max(0, int(f * (n_rows - 1)))) for f in _parse_nsino(args.nsino)})
+        nsino = _parse_nsino(args.nsino)
+        if args.auto_nsino:
+            try:
+                from .headless import nsino_from_projections
+                ns = nsino_from_projections(path)
+            except Exception as e:
+                ns = None
+                _log(f"Auto nsino: {e}; using --nsino {args.nsino}", "WARNING")
+            if ns is not None:
+                nsino = [float(ns)]
+                _log(f"Auto nsino: row fraction {ns}")
+        rows = sorted({min(n_rows - 1, max(0, int(f * (n_rows - 1)))) for f in nsino})
         try:
             if args.rotation_axis_auto == "auto" and center is None:
                 center = auto_center(cfg, rows[0])
@@ -356,6 +373,17 @@ def main(argv=None) -> int:
         cfg["output"]["dataset"] = "/exchange/data"
     if args.end_row > args.start_row or (args.end_row < 0 and args.start_row > 0):
         cfg["input"]["rows"] = [max(0, args.start_row), n_rows if args.end_row < 0 else min(n_rows, args.end_row)]
+    if (args.auto_rows and not cfg["input"].get("rows")
+            and str(cfg["geometry"].get("type", "parallel")) == "parallel"):
+        try:
+            from .headless import rows_from_projection
+            ar = rows_from_projection(path)
+        except Exception as e:
+            ar = None
+            _log(f"Auto rows: {e}; reconstructing all rows", "WARNING")
+        if ar is not None:
+            cfg["input"]["rows"] = [int(ar[0]), int(ar[1])]
+            _log(f"Auto rows: rows {ar[0]}-{ar[1]}")
     if not (partial.get("input") or {}).get("staging_path"):
         sp = _local_staging(info, cfg["input"].get("rows"), scan)
         if sp:
