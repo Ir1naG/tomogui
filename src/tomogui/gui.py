@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (
     QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,QFrame,
     QDialog, QSplitter
 )
-from PyQt5.QtCore import Qt, QEvent, QProcess, QEventLoop, QSize, QProcessEnvironment, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QProcess, QEventLoop, QSize, QProcessEnvironment, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
 from pathlib import Path
 
@@ -379,6 +379,7 @@ class TomoGUI(QWidget):
         self._current_img_path = None
         self.cor_data = {}
         self.batch_running = False
+        self._tg_running = {}            # tomograd mode: (kind, file) -> QProcess of a background Try / Full
         self.batch_file_list = []
         self.highlight_scan = None
         self.highlight_row = None
@@ -574,6 +575,7 @@ class TomoGUI(QWidget):
         self.cuda_box_try.setStyleSheet("QSpinBox { font-size: 10.5pt; }")
         single_ops.addWidget(self.cuda_box_try)
         try_btn = QPushButton(" Try ")
+        self.try_btn = try_btn
         try_btn.setStyleSheet("QPushButton { font-size: 11pt; font-weight:bold; }")
         try_btn.clicked.connect(self.try_reconstruction)
         single_ops.addWidget(try_btn)
@@ -4499,6 +4501,8 @@ class TomoGUI(QWidget):
         # Load saved params for newly selected dataset only when NOT batch-processing
         if not self._batch_active:
             self._load_scan_params(self.highlight_scan)
+        if self._tg_mode() and not self._batch_active:
+            self.tg_panel.file_selected(self.highlight_scan)   # metadata in a worker thread (lamino angle)
         box = getattr(self, "auto_cor_box", None)
         if box is not None and box.isChecked() and not self._batch_active:
             self._auto_cor(self.highlight_scan)
@@ -4538,7 +4542,7 @@ class TomoGUI(QWidget):
         self._auto_cor_queue_active = False
 
     def _auto_cor(self, path, chained=False):
-        """Auto COR: tomograd find_center in a background thread at the Auto
+        """Auto COR: tomograd find_center in a helper process at the Auto
         nsino row; the result goes into the Try COR and the file's COR cell.
         A file whose COR cell already holds a value is skipped (clear the cell
         to recompute). Returns True when a computation was started."""
@@ -4551,48 +4555,25 @@ class TomoGUI(QWidget):
             return False
         if not path or not os.path.exists(path):
             return False
-        cfg = panel.center_config(path)
-        if cfg is None:
-            return False
         method = panel.fc_method.currentData() if hasattr(panel, "fc_method") else "cpr"
         use_nsino = bool(getattr(self, "auto_nsino_box", None) and self.auto_nsino_box.isChecked())
-        try:
-            device = panel.host.device()
-        except Exception:
-            device = None
-        cache = self.__dict__.setdefault("_auto_nsino_cache", {})
+        # find_center (and the Auto nsino row) run in a helper process: the GUI never reads the scan, never
+        # touches the GPU, and a click on another file cancels the computation for the file left behind
+        req = panel.tool_request("find_center", path, kwargs={"method": method}, auto_nsino=use_nsino)
+        if req is None:
+            return False
+        if not chained:
+            for name in [n for n in panel._jobs if n.startswith("auto_cor:") and not n.endswith(":chained")]:
+                panel.cancel_tool(name)
+        name = f"auto_cor:{path}" + (":chained" if chained else "")
+        if name in panel._jobs:
+            return False
         self._auto_cor_pending = path
         self.log_output.append(f'Auto COR: {os.path.basename(path)} ({method}) ...')
-
-        def job():
-            from .tomograd_backend import tools as _tools
-            import h5py
-            row, ns = None, None
-            if use_nsino:
-                try:
-                    key = (os.path.normpath(path), os.path.getmtime(path))
-                    if key not in cache:
-                        cache[key] = nsino_from_projections(path)
-                    ns = cache[key]
-                except Exception:
-                    ns = None
-            if ns is not None:
-                with h5py.File(path, "r", locking=False) as f:
-                    nr = int(f["/exchange/data"].shape[1])
-                row = int(round(float(ns) * (nr - 1)))
-            kw = dict(method=method, config=cfg)
-            if device:
-                kw["device"] = device
-            if row is not None:
-                kw["row"] = row
-            r = _tools().find_center(path, **kw)
-            r["_row"], r["_nsino"] = row, ns
-            return r
-
         if chained:
             self._auto_cor_queue_active = True
-        panel._run(job, done=lambda r, p=path, ch=chained: self._auto_cor_done(p, r, ch))
-        return True
+            panel._on_cancel[name] = self._auto_cor_next
+        return panel.run_tool(name, req, lambda r, p=path, ch=chained: self._auto_cor_done(p, r, ch))
 
     def _auto_cor_done(self, path, r, chained=False):
         try:
@@ -4828,20 +4809,26 @@ class TomoGUI(QWidget):
         self.log_output.append("Enable laminography params, set recon way to recon_steps for try and full recon")
 
     def abort_process(self):
+        """Stop every running reconstruction without blocking the GUI: SIGTERM to the process group
+        (tomograd mode: the job and all its children), SIGKILL after a grace period."""
+        from .tomograd_jobs import stop_process
+        panel = getattr(self, "tg_panel", None)
+        tool_jobs = list(panel._jobs) if panel is not None else []
+        for name in tool_jobs:
+            panel.cancel_tool(name)
         if not self.process:
-          self.log_output.append('<span style="color:red;">No running process.</span>')
-          return
+            if not tool_jobs:
+                self.log_output.append('<span style="color:red;">No running process.</span>')
+            return
 
         for p, name in list(self.process):
-            if p.state() != QProcess.NotRunning:
-                p.terminate()
-
-        for p, name in list(self.process):
-            if p.state() != QProcess.NotRunning:
-                if not p.waitForFinished(2000):
-                    p.kill()
-                    p.waitForFinished(2000)
-                    self.log_output.append(f'<span style="color:red;">\u26d4 [{name}] aborted.</span>')
+            try:
+                if p.state() != QProcess.NotRunning:
+                    p.setProperty("tg_cancelled", True)
+                    stop_process(p)
+                    self.log_output.append(f'<span style="color:orange;">\u26d4 [{name}] stopping ...</span>')
+            except RuntimeError:
+                pass
 
         self.process.clear()
         self.batch_running = False
@@ -4927,7 +4914,13 @@ class TomoGUI(QWidget):
                 self.process[:] = [(pp, nn) for (pp, nn) in self.process if pp is not p]
             except Exception:
                 pass
-            if code != 0:
+            try:
+                cancelled = bool(p.property("tg_cancelled"))
+            except RuntimeError:                 # QProcess already deleted (window closing)
+                cancelled = False
+            if cancelled:
+                self.log_output.append(f'<span style="color:orange;">\u26d4 [{name}] stopped by the user</span>')
+            elif code != 0:
                 self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
             if loop is not None:
@@ -4955,6 +4948,10 @@ class TomoGUI(QWidget):
             self.process = []
         self.process.append((p, name))
 
+        if machine == "Local" and self._tg_mode() and is_recon_exe(self._cmd_exe(cmd)):
+            # own process group: Abort / closing the window stops the job and every process it started
+            from .tomograd_jobs import session_cmd
+            cmd = session_cmd(cmd)
         p.start(str(cmd[0]), [str(a) for a in cmd[1:]])
 
         if wait:
@@ -5095,28 +5092,42 @@ class TomoGUI(QWidget):
             self.log_output.append('You are using params from GUI')
             cmd = self._try_cmd_from_gui(proj_file, None if cor_method == "auto" else cor)
 
+        use_conf = self.use_conf_box.isChecked()
+
+        def _complete(code):
+            try:
+                if code == 0:
+                    # Resolve by filename so a click on another row during the
+                    # run doesn't push "Done try" onto the wrong file.
+                    status_row = self._find_row_by_filepath(proj_file)
+                    if status_row is None:
+                        status_row = self.highlight_row
+                    self._update_row(row=status_row, color='orange', status='Done try')
+                    self.log_output.append(f'<span style="color:green;">Done try recon {proj_file}</span>')
+                    return True
+                elif code == -15:
+                    self.log_output.append(f'<span style="color:orange;">Try recon {proj_file} stopped</span>')
+                    return False
+                else:
+                  self.log_output.append(f'<span style="color:red;">Try recon {proj_file} failed</span>')
+                  return False
+            finally:
+                if use_conf:
+                    try:
+                        if os.path.exists(temp_try):
+                            os.remove(temp_try)
+                            self.log_output.append(f"\U0001f9f9 Removed {temp_try}")
+                    except Exception as e:
+                      self.log_output.append(f'<span style="color:red;">Could not remove {temp_try}: {e}</span>')
+
+        if self._tg_mode():
+            # tomograd mode: preflight validation (nothing starts with an invalid config), then in the
+            # background (the button shows "Running..."; Abort stops the process group)
+            if not self.tg_panel.preflight(proj_file, "try"):
+                return False
+            return self._tg_launch("try", proj_file, cmd, gpu, "Try recon", _complete)
         code = self.run_command_live(cmd, proj_file=proj_file, job_label="Try recon", wait=True, cuda_devices=gpu)
-        try:
-            if code == 0:
-                # Resolve by filename so a click on another row during the
-                # run doesn't push "Done try" onto the wrong file.
-                status_row = self._find_row_by_filepath(proj_file)
-                if status_row is None:
-                    status_row = self.highlight_row
-                self._update_row(row=status_row, color='orange', status='Done try')
-                self.log_output.append(f'<span style="color:green;">Done try recon {proj_file}</span>')
-                return True
-            else:
-              self.log_output.append(f'<span style="color:red;">Try recon {proj_file} failed</span>')
-              return False
-        finally:
-            if self.use_conf_box.isChecked():
-                try:
-                    if os.path.exists(temp_try):
-                        os.remove(temp_try)
-                        self.log_output.append(f"\U0001f9f9 Removed {temp_try}")
-                except Exception as e:
-                  self.log_output.append(f'<span style="color:red;">Could not remove {temp_try}: {e}</span>')
+        return _complete(code)
 
     def try_ai_reconstruction(self):
         """Run Try + AI-COR (in a single tomocupy call) then Full recon.
@@ -5321,7 +5332,21 @@ class TomoGUI(QWidget):
         self.log_output.append(f'<span style="color:green;">🔄 Sync Acquisition started — watching {data_folder}</span>')
 
     def closeEvent(self, event):
-        """Ensure background threads stop cleanly before the window closes."""
+        """Ensure background threads stop cleanly before the window closes. Running jobs: ask, then stop
+        them (with their process groups) instead of leaving them orphaned on the GPU."""
+        jobs = self._running_jobs()
+        if jobs:
+            shown = ", ".join(jobs[:6]) + (" ..." if len(jobs) > 6 else "")
+            ans = QMessageBox.question(
+                self, "Jobs running",
+                f"{len(jobs)} job(s) still running: {shown}\n\nStop them and quit?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._stop_all_jobs_blocking()
+        elif getattr(self, "tg_panel", None) is not None:
+            self.tg_panel.shutdown()             # lets short worker threads (inspect, validate) finish
         try:
             if self._sync_watcher:
                 self._sync_watcher.stop()
@@ -5332,6 +5357,22 @@ class TomoGUI(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+    def _stop_all_jobs_blocking(self):
+        """Window closing: stop reconstructions, the batch queue and tomograd helper processes (waits briefly)."""
+        from .tomograd_jobs import stop_process_blocking
+        self.batch_running = False
+        procs = [p for p, _ in list(getattr(self, "process", None) or [])]
+        procs += [v[0] for v in list((getattr(self, "batch_running_jobs", None) or {}).values())]
+        for p in procs:
+            try:
+                p.setProperty("tg_cancelled", True)
+                stop_process_blocking(p)
+            except RuntimeError:
+                pass
+        panel = getattr(self, "tg_panel", None)
+        if panel is not None:
+            panel.shutdown()
 
     def _stop_sync(self):
         if self._sync_watcher:
@@ -5600,11 +5641,72 @@ class TomoGUI(QWidget):
           self.log_output.append(f'<span style="color:red;">Tomolog upload failed: {os.path.basename(filepath)}</span>')
 
     def _update_full_btn_state(self):
-        """Grey out Full button only while the currently selected file is running locally."""
-        if self._running_full_file and self.highlight_scan == self._running_full_file:
-            self.full_btn.setEnabled(False)
-        else:
-            self.full_btn.setEnabled(True)
+        """Grey out Full (and, in tomograd mode, Try) only while the selected file's job of that kind runs."""
+        running = getattr(self, "_tg_running", {})
+        cur = os.path.normpath(self.highlight_scan) if self.highlight_scan else None
+        full_busy = bool(self._running_full_file and self.highlight_scan == self._running_full_file) \
+            or ("full", cur) in running
+        self.full_btn.setEnabled(not full_busy)
+        self.full_btn.setText(" Running... " if ("full", cur) in running else " Full ")
+        tb = getattr(self, "try_btn", None)
+        if tb is not None:
+            try_busy = ("try", cur) in running
+            tb.setEnabled(not try_busy)
+            tb.setText(" Running... " if try_busy else " Try ")
+
+    def _tg_launch(self, kind, proj_file, cmd, gpu, job_label, on_code):
+        """tomograd mode: run a Try / Full in the background (QProcess in its own process group, log streamed,
+        no nested event loop) and call ``on_code(exit_code)`` when it ends. The same job for the same file is
+        not started twice. Returns True when started."""
+        running = self.__dict__.setdefault("_tg_running", {})
+        key = (kind, os.path.normpath(proj_file))
+        if key in running:
+            self.log_output.append(f'<span style="color:orange;">{job_label} of {os.path.basename(proj_file)} '
+                                   f'is already running (Abort stops it)</span>')
+            return False
+        p = self.run_command_live(cmd, proj_file=proj_file, job_label=job_label, wait=False, cuda_devices=gpu)
+        if p is None:
+            return False
+        running[key] = p
+        self._update_full_btn_state()
+        done = {"v": False}
+
+        def _end(code, *_):
+            if done["v"]:
+                return
+            done["v"] = True
+            running.pop(key, None)
+            try:
+                try:
+                    if p.property("tg_cancelled"):
+                        code = -15
+                except RuntimeError:
+                    pass
+                on_code(code)
+            except Exception as e:                    # shown, not swallowed
+                self.log_output.append(f'<span style="color:red;">{job_label}: {type(e).__name__}: {e}</span>')
+            finally:
+                self._update_full_btn_state()
+
+        p.finished.connect(_end)
+        p.errorOccurred.connect(lambda err: _end(-1) if err == QProcess.FailedToStart else None)
+        return True
+
+    def _running_jobs(self):
+        """Names of the jobs still running (reconstructions, batch, tomograd helper processes)."""
+        names = []
+        for p, name in list(getattr(self, "process", None) or []):
+            try:
+                if p.state() != QProcess.NotRunning:
+                    names.append(name)
+            except RuntimeError:
+                pass
+        if getattr(self, "batch_running", False):
+            names.append("batch queue")
+        panel = getattr(self, "tg_panel", None)
+        if panel is not None:
+            names += [f"tomograd {n}" for n in panel.busy()]
+        return names
 
     def full_reconstruction(self, explicit_file=None, explicit_cor=None):
         """Run a full reconstruction. Called both from the "Full" button and
@@ -5637,6 +5739,7 @@ class TomoGUI(QWidget):
         self._running_full_file = proj_file
         self._update_full_btn_state()
         temp_full = None
+        handed_off = False
         try:
             pn = os.path.splitext(os.path.basename(proj_file))[0]
             recon_way = self.recon_way_box_full.currentText()
@@ -5709,40 +5812,68 @@ class TomoGUI(QWidget):
                 cmd += self._gather_Data_args()
                 cmd += self._gather_Performance_args()
 
-            code = self.run_command_live(cmd, proj_file=proj_file, job_label="Full recon", wait=True, cuda_devices=gpu)
-            if code == 0:
-                info = self._resolve_full_recon(self.data_path.text(), pn)
-                if info['kind'] and info['range'] is not None:
-                    n1, n2 = info['range']
-                    status = f"Full {n1}-{n2}"
-                elif info['kind']:
-                    status = f"Full ({info['kind']})"
-                else:
-                    status = "Done full"
-                # Re-resolve the row at completion time — a refresh may
-                # have reshuffled rows while the job was running, and we
-                # must still land the status on THIS file, not on the
-                # one currently highlighted.
-                status_row = self._find_row_by_filepath(proj_file)
-                if status_row is None:
-                    status_row = target_row
-                self._update_row(row=status_row, color='green', status=status)
-                self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
-                self._queue_auto_crop(proj_file)
-                return True
-            else:
-                self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
-                return False
-        finally:
-            if temp_full is not None:
+            def _cleanup():
+                if temp_full is not None:
+                    try:
+                        if os.path.exists(temp_full):
+                            os.remove(temp_full)
+                            self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
+                    except OSError as e:
+                        self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
+                if self._running_full_file == proj_file:
+                    self._running_full_file = None
+                self._update_full_btn_state()
+
+            def _complete(code):
                 try:
-                    if os.path.exists(temp_full):
+                    if code == 0:
+                        info = self._resolve_full_recon(self.data_path.text(), pn)
+                        if info['kind'] and info['range'] is not None:
+                            n1, n2 = info['range']
+                            status = f"Full {n1}-{n2}"
+                        elif info['kind']:
+                            status = f"Full ({info['kind']})"
+                        else:
+                            status = "Done full"
+                        # Re-resolve the row at completion time — a refresh may
+                        # have reshuffled rows while the job was running, and we
+                        # must still land the status on THIS file, not on the
+                        # one currently highlighted.
+                        status_row = self._find_row_by_filepath(proj_file)
+                        if status_row is None:
+                            status_row = target_row
+                        self._update_row(row=status_row, color='green', status=status)
+                        self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
+                        self._queue_auto_crop(proj_file)
+                        return True
+                    elif code == -15:
+                        self.log_output.append(f'<span style="color:orange;">Full recon {proj_file} stopped</span>')
+                        return False
+                    else:
+                        self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
+                        return False
+                finally:
+                    _cleanup()
+
+            if self._tg_mode() and not self.tg_panel.preflight(proj_file, "full"):
+                return False
+            if self._tg_mode() and explicit_file is None:
+                # tomograd mode, Full button: in the background; completion via _complete
+                started = self._tg_launch("full", proj_file, cmd, gpu, "Full recon", _complete)
+                handed_off = started
+                return started
+            code = self.run_command_live(cmd, proj_file=proj_file, job_label="Full recon", wait=True, cuda_devices=gpu)
+            return _complete(code)
+        finally:
+            if not handed_off:
+                if temp_full is not None and os.path.exists(temp_full):
+                    try:
                         os.remove(temp_full)
-                        self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
-                except OSError as e:
-                    self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
-            self._running_full_file = None
-            self._update_full_btn_state()
+                    except OSError:
+                        pass
+                if self._running_full_file == proj_file:
+                    self._running_full_file = None
+                self._update_full_btn_state()
 		    
     #=============Batch OPERATIONS==================
     def _batch_select_all(self):
@@ -8523,6 +8654,9 @@ class TomoGUI(QWidget):
             return cmd
         if self._uses_config(cmd):
             return cmd
+        if self._cmd_exe(cmd) == "tomogui-tomograd":
+            # tomograd mode: the runner finds the row itself (no projection reading on the GUI thread)
+            return list(cmd) + ["--auto-nsino"]
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
             return cmd
@@ -8560,6 +8694,9 @@ class TomoGUI(QWidget):
             return cmd
         if self._uses_config(cmd):
             return cmd
+        if self._cmd_exe(cmd) == "tomogui-tomograd":
+            # tomograd mode: the runner finds the rows itself (no projection reading on the GUI thread)
+            return list(cmd) + ["--auto-rows"]
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
             return cmd
@@ -9628,6 +9765,12 @@ class TomoGUI(QWidget):
                 f"Wait for it to finish or Stop it before starting jobs on {machine}.")
             return
 
+        if (self._tg_mode() and selected_files and recon_type in ("try", "full")
+                and not self.tg_panel.preflight(selected_files[0].get("path") or selected_files[0].get("file"),
+                                                recon_type)):
+            # tomograd mode: the tabs' config is checked once (same for every file) before anything is queued
+            self._batch_active = False
+            return
         jobs_to_add = [(f, recon_type, machine) for f in selected_files]
 
         # Mark all jobs as queued
@@ -9826,11 +9969,11 @@ class TomoGUI(QWidget):
                 )
                 self.progress_window.batch_queue_label.setText(f"Queue: {len(self.batch_job_queue)} jobs waiting")
 
-            QApplication.processEvents()
-
             if self.batch_running_jobs:
-                import time
-                time.sleep(0.2)
+                # wait 0.2 s in an event loop (was time.sleep: the GUI froze 5 times per second)
+                self._idle_wait(200)
+            else:
+                QApplication.processEvents()
 
         # Finalize
         if progress_window_opened:
@@ -9845,6 +9988,12 @@ class TomoGUI(QWidget):
         self._batch_active = False   # re-enable per-scan param load/save on clicks
         self.log_output.append('<span style="color:blue;">batch_running set to False, ready for new batch</span>')
 
+
+    def _idle_wait(self, ms):
+        """Wait ``ms`` while the event loop keeps running (repaints, clicks, process output)."""
+        loop = QEventLoop()
+        QTimer.singleShot(int(ms), loop.quit)
+        loop.exec_()
 
     def _show_job_queue(self):
         """Open (or bring to front) the batch job-queue overview window.
@@ -9873,15 +10022,12 @@ class TomoGUI(QWidget):
         self._batch_active = False   # re-enable per-scan param load/save on clicks
 
         # ===== Kill all running processes =====
+        from .tomograd_jobs import stop_process
         for gpu_id, (process, file_info, job_recon_type) in list(self.batch_running_jobs.items()):
             try:
-                # Best-effort terminate → kill
-                try:
-                    process.terminate()
-                    if not process.waitForFinished(1500):
-                        process.kill()
-                except Exception:
-                    process.kill()
+                # terminate (process group in tomograd mode) -> kill after a grace period, without blocking
+                process.setProperty("tg_cancelled", True)
+                stop_process(process)
             except Exception:
                 pass
 
@@ -10214,7 +10360,10 @@ class TomoGUI(QWidget):
             + " ".join(str(a) for a in cmd)
         )
 
-        # Start process
+        # Start process (tomograd mode, local: in its own process group so Stop ends all of it)
+        if machine == "Local" and not use_terminal and self._tg_mode():
+            from .tomograd_jobs import session_cmd
+            cmd = session_cmd(cmd)
         p.start(str(cmd[0]), [str(a) for a in cmd[1:]])
 
         # Wait a moment for process to actually start
@@ -10781,17 +10930,15 @@ class _TomogradHost:
         self.g._tg_show_images(paths, title)
 
     def device(self):
-        env = os.environ.get("TOMOGRAD_AGENT_DEVICE")
-        if env:
-            return env
+        """Explicit device ($TOMOGRAD_AGENT_DEVICE) or None: then :meth:`gpu_index` is resolved in the helper
+        process (cuda:N when CUDA has it, else tomograd's automatic choice), so TomoGUI never touches CUDA."""
+        return os.environ.get("TOMOGRAD_AGENT_DEVICE") or None
+
+    def gpu_index(self):
         try:
-            import torch
-            n = int(self.g.cuda_box_try.value())
-            if torch.cuda.is_available() and n < torch.cuda.device_count():
-                return f"cuda:{n}"
+            return int(self.g.cuda_box_try.value())
         except Exception:
-            pass
-        return None
+            return None
 
     def recon_folder(self, f=None):
         return self.g._recon_folder(self.g.data_path.text().strip() or None)

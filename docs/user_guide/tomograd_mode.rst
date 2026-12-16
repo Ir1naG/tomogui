@@ -87,6 +87,16 @@ parameter form from ``describe("<kind>:<method>")`` when the method changes, so
 methods and options added to tomograd appear without TomoGUI changes. An
 empty field means "tomograd default"; only values that differ from the default
 are stored. Rarely changed options sit in a collapsed **Advanced** box.
+Optional sub-sections (``input.mosaic``, ``output.multiscale``) are boxes with a
+tick: unticked = off. Lists of numbers are typed comma-separated (the element
+order is in the placeholder, e.g. ``rx ry rz | dx dy dz | ux uy uz | vx vy vz``
+for ASTRA vectors) and their length is checked. File fields have a **...**
+button and are stored as absolute paths. Every method has an **other params**
+field (YAML mapping) for parameters it does not describe, so loaded configs
+keep them. Only a few keys have no widget, because the Main tab sets them:
+``input.path`` (file list), ``geometry.rotation_center`` / ``reconstruction.center``
+(COR), ``output.path`` / ``output.dataset`` (Recon Folder, ``/exchange/data``),
+``output.overwrite`` (Output tab check box) and ``version``.
 
 .. figure:: /_static/screenshots/tomograd_main.png
    :alt: TomoGUI in tomograd mode
@@ -99,7 +109,10 @@ Input
    ``[view, row, col]``, angles, flats/darks, stored energy / pixel size /
    propagation distance / lamino angle, synthetic flag, hints) and the
    ``input.*`` options: format, datasets, flats/darks/angles, angle unit,
-   ``rows`` ROI ``[start, stop)``, binning, staging.
+   ``rows`` ROI ``[start, stop)``, binning, staging. **mosaic** (tick to use):
+   tiles or pattern + grid, offsets, blending...; **Estimate offsets** runs
+   ``find_mosaic_offsets`` and fills the box in, **Load mosaic config...** reads
+   ``input.mosaic`` from a YAML file.
 
    .. image:: /_static/screenshots/tomograd_tab_input.png
       :width: 70%
@@ -126,9 +139,17 @@ Geometry
    **Preview slice**: one row through the full pipeline at the current COR.
    **Try** settings: search width / step and slice position (``nsino``) of the
    Try button. Then ``geometry.*``: type (parallel / laminography / cone /
-   vector; type-specific fields appear for the chosen type), angle override,
-   pixel / voxel size, lamino angle, detector tilts... If the type is left at
-   its default, a laminography angle stored in the file is applied automatically.
+   vector), angle override, pixel / voxel size... Changing the type shows its
+   group at once, each with a caption saying what goes where: **Laminography**
+   (lamino angle = tilt of the axis towards the beam, axis roll about the beam),
+   **Cone beam** (distances, offsets), **Vector** (per-view vectors file; no
+   angle fields; reconstructs on a lab-aligned grid, so prefer laminography unless
+   per-view corrections are needed), and, for every type, **Detector rotation
+   (deg)** (skew / tilt / slant). When a file with a stored laminography angle is
+   selected and the type is at its default, laminography is preselected and the
+   stored angle is shown (it is not saved: each file uses its own). Centre finding
+   uses the geometry of these tabs (tomograd switches to a geometry-aware method
+   for non-parallel geometries; its notes and warnings appear in the log).
 
    .. image:: /_static/screenshots/tomograd_tab_geometry.png
       :width: 70%
@@ -154,6 +175,13 @@ Run
    offending fields get a red / orange frame), **Estimate resources** (memory
    per chunk, disk, rough time), **Show / Save / Load YAML**. There is no
    separate run button: use Try / Full / batch on the Main tab.
+   **Command line / HPC**: **Save config for CLI...** writes the exact config of
+   the tabs for the selected file (input, output and centre filled in) after
+   tomograd has validated it, and shows the commands to run it:
+   ``tomograd recon <file>.yaml`` and
+   ``mpiexec -n N tomograd recon <file>.yaml --set distributed.enabled=true``
+   (Aurora / Polaris / clusters; PBS scripts are in tomograd's
+   ``docs/guide/hpc_alcf.md``).
 
    .. image:: /_static/screenshots/tomograd_tab_run.png
       :width: 70%
@@ -198,6 +226,20 @@ values of the tabs, written to ``<Recon Folder>/tomograd_configs/``):
   TomoCuPy does) unless *Overwrite existing outputs* is unticked.
 * **Batch** runs the same configuration for every selected file, sequentially
   per GPU as for TomoCuPy, each with the COR of its row.
+
+Nothing of this blocks the window. Before Try, Full or a batch starts, the
+config is validated (``validate_config``); with errors nothing is started, the
+errors are listed and the fields framed. Try and Full then run in the
+background as separate processes (the button shows *Running...*; the same job
+for the same file is not started twice), in their own process group: **Abort**
+stops the job and every process it started (SIGTERM, then SIGKILL after 3 s).
+Find centre, Auto COR, Preview slice, Centre sweep, Estimate resources and
+Estimate offsets run in short-lived helper processes (``python -m
+tomogui.tomograd_call``): their button turns into **Cancel** while they run,
+TomoGUI itself never reads projections or uses the GPU, and the GPU memory is
+returned when the helper ends. Closing TomoGUI with jobs running asks whether
+to stop them. *Auto nsino* / *Auto rows* are computed by the runner, not in
+the window.
 
 Outputs follow the Recon Folder bar (default ``<data folder>_rec``, beside the
 raw data folder, never inside it). The raw data are opened read-only.
