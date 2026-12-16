@@ -79,6 +79,24 @@ class FieldSpec:
     method_kind: Optional[str] = None                           # kind == method
     scale: float = 1.0               # config value = shown value * scale (e.g. mm shown, m stored)
     config_unit: Optional[str] = None
+    editable: bool = False           # choice that also accepts typed values (e.g. Union[bool, str])
+    # kind == group: an optional object (anyOf[object, null|bool]) is a checkable group box
+    optional: bool = False
+    default_on: bool = True          # checked at the default
+    off_value: Any = None            # config value when unchecked (None or False)
+    length: Optional[int] = None     # kind == numbers: required number of elements (None: any)
+    item_type: str = "number"        # kind == numbers: number | integer
+    is_path: bool = False            # a file / directory path: browse button, made absolute
+
+    def numbers_hint(self) -> str:
+        """Element order of a fixed-length number list (e.g. ASTRA vector rows)."""
+        if self.length == 12:
+            return "rx ry rz | dx dy dz | ux uy uz | vx vy vz (ASTRA order)"
+        if self.length == 3:
+            return "x, y, z"
+        if self.length == 2:
+            return "u, v" if self.key.endswith(("_px", "_mm")) else "2 numbers"
+        return "numbers, comma separated"
 
     def tooltip(self) -> str:
         parts = [f"<b>{self.key}</b>"]
@@ -113,8 +131,40 @@ def _is_method_obj(v: Dict[str, Any]) -> bool:
     return v.get("type") == "object" and "method" in props and "params" in props
 
 
+# number lists whose length tomograd does not declare (minItems / maxItems) yet
+_KNOWN_LENGTHS = {"geometry.vector": 12, "geometry.axis": 3}
+_PATH_SUFFIXES = ("_file", "_path", "_dir")
+
+
+def is_path_key(key: str) -> bool:
+    """Config keys / method parameters that hold a file or directory path."""
+    name = key.rsplit(".", 1)[-1]
+    return name.endswith(_PATH_SUFFIXES) or key in ("geometry.angles", "input.mosaic.pattern")
+
+
+def _numbers_spec(key, name, v, default, nullable, unit, desc):
+    it = (v.get("items") or {}).get("type")
+    it = [t for t in (it if isinstance(it, list) else [it]) if t != "null"]
+    if it not in (["number"], ["integer"]):
+        return None
+    n = v.get("maxItems") if v.get("minItems") == v.get("maxItems") else None
+    if n is None:
+        n = _KNOWN_LENGTHS.get(key)
+    if n is None and isinstance(default, list) and default and v.get("type") == "array" and not nullable:
+        n = len(default)
+    return FieldSpec(key, name, "numbers", default=default, nullable=nullable, unit=unit, description=desc,
+                     length=n, item_type=it[0])
+
+
 def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     """FieldSpec of one JSON-schema property (None: not representable)."""
+    f = _field_from_schema(key, p)
+    if f is not None and f.kind in ("str", "text") and is_path_key(key):
+        f.is_path = True
+    return f
+
+
+def _field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     name = key.rsplit(".", 1)[-1]
     desc = p.get("description", "") or ""
     unit = p.get("x-unit")
@@ -128,6 +178,8 @@ def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
                 return FieldSpec(key, name, "method", default=d, choices=choices,
                                  description=desc or v.get("description", ""),
                                  method_kind=name)
+        has_null = any(v.get("type") == "null" for v in variants)
+        has_bool = any(v.get("type") == "boolean" for v in variants)
         for v in variants:
             # an object variant becomes a sub-form only when the default is that
             # object (outliers, multiscale); otherwise (e.g. geometry.angles:
@@ -137,10 +189,31 @@ def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
                 f = field_from_schema(key, dict(v, default=vdef,
                                                 description=desc or v.get("description", "")))
                 if f is not None:
-                    f.nullable = any(x.get("type") == "null" for x in variants)
+                    f.nullable = has_null
+                    if isinstance(default, dict) and (has_null or has_bool):
+                        # e.g. output.multiscale: {levels, downsample} | false -> checked group, unchecked = false
+                        f.optional, f.default_on, f.off_value = True, True, (False if has_bool else None)
+                return f
+            # anyOf[object, null] with a null default (input.mosaic): a checkable group, unchecked = null
+            if (v.get("type") == "object" and v.get("properties") and default is None
+                    and all(x is v or x.get("type") == "null" for x in variants)):
+                f = field_from_schema(key, dict(v, description=desc or v.get("description", "")))
+                if f is not None:
+                    f.nullable = True
+                    f.optional, f.default_on, f.off_value = True, False, None
+                return f
+        # [numbers] | null (input.rows, geometry.volume_shape_yx, geometry.vector ...): comma-separated numbers
+        arrays = [v for v in variants if v.get("type") == "array"]
+        if len(arrays) == 1 and all(v is arrays[0] or v.get("type") == "null" for v in variants):
+            f = _numbers_spec(key, name, arrays[0], default, True, unit, desc)
+            if f is not None:
                 return f
         consts = [v["const"] for v in variants if "const" in v]
-        nullable = any(v.get("type") == "null" for v in variants) or default is None
+        nullable = has_null or default is None
+        # const strings and booleans only (e.g. input.mosaic.refine: auto | true | false) -> a choice
+        if consts and has_bool and all("const" in v or v.get("type") in ("boolean", "null") for v in variants):
+            return FieldSpec(key, name, "choice", default=default, choices=consts + [True, False],
+                             nullable=has_null, unit=unit, description=desc)
         return FieldSpec(key, name, "text", default=default, nullable=nullable, unit=unit,
                          description=desc + (f" (also: {', '.join(map(str, consts))})" if consts else ""))
     if "enum" in p:
@@ -156,8 +229,9 @@ def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     hi = p.get("maximum", p.get("exclusiveMaximum"))
     if core == ["object"]:
         props = p.get("properties")
-        if not props:
-            return None                      # free-form dict (e.g. reconstruction.params)
+        if not props:                        # free-form dict (e.g. input.raw): YAML text
+            return FieldSpec(key, name, "text", default=default, nullable=nullable or default is None,
+                             unit=unit, description=desc + " (YAML mapping, e.g. {key: value})")
         children = []
         for k, sub in props.items():
             if "default" not in sub and isinstance(default, dict) and k in default:
@@ -169,6 +243,15 @@ def field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     if core == ["boolean"]:
         return FieldSpec(key, name, "bool", default=bool(default) if default is not None else False,
                          description=desc)
+    if core == ["array"]:
+        f = _numbers_spec(key, name, p, default, nullable, unit, desc)
+        if f is not None:
+            return f
+    if sorted(core) == ["boolean", "string"]:
+        # Union[bool, str] (e.g. output.fsync: auto | true | false): a choice that also takes other strings
+        choices = ([default] if isinstance(default, str) else []) + [True, False]
+        return FieldSpec(key, name, "choice", default=default, choices=choices, nullable=nullable,
+                         unit=unit, description=desc, editable=True)
     if core == ["integer"] and not nullable:
         return FieldSpec(key, name, "int", default=default, unit=unit, description=desc,
                          minimum=lo, maximum=hi)
@@ -219,14 +302,33 @@ def field_from_param(p: Dict[str, Any], key: Optional[str] = None,
                          nullable=nullable, **common)
     if core == ["boolean"]:
         return FieldSpec(key or name, name, "bool", default=bool(default), **common)
+    if sorted(core) == ["boolean", "string"]:
+        choices = ([default] if isinstance(default, str) else []) + [True, False]
+        return FieldSpec(key or name, name, "choice", default=default, choices=choices,
+                         nullable=nullable, editable=True, **common)
     if core == ["integer"]:
         return FieldSpec(key or name, name, "int", default=default,
                          nullable=nullable or default is None, **common)
     if core == ["number"]:
         return FieldSpec(key or name, name, "float", default=default, nullable=nullable, **common)
     if core == ["string"]:
-        return FieldSpec(key or name, name, "str", default=default, nullable=nullable, **common)
+        return FieldSpec(key or name, name, "str", default=default, nullable=nullable,
+                         is_path=is_path_key(name), **common)
     return FieldSpec(key or name, name, "text", default=default, nullable=True, **common)
+
+
+def normalize_path(v: Any) -> Any:
+    """A typed / pasted path as an absolute path: quotes and file:// removed, ~ expanded. Relative paths are
+    taken from TomoGUI's working directory, as the in-GUI checks see them (tomograd itself would resolve them
+    against the directory of the config file, which for Full is the Recon Folder)."""
+    if not isinstance(v, str) or not v.strip() or v.strip().lower() in ("default", "auto", "none", "null"):
+        return v
+    t = v.strip().strip("'\"")
+    if t.startswith("file://"):
+        t = t[len("file://"):]
+    if any(c in t for c in "*?["):                 # glob pattern (input.mosaic.pattern): only expand ~
+        return os.path.expanduser(t)
+    return os.path.abspath(os.path.expanduser(t))
 
 
 # ---------------------------------------------------------------------------
@@ -373,13 +475,25 @@ def match_issue_key(issue: str, keys: List[str]) -> Optional[str]:
     return best
 
 
+def keys_mentioned(issue: str, keys: List[str]) -> List[str]:
+    """Widget keys named anywhere in an issue message (whole dotted names)."""
+    import re
+    return [k for k in keys if re.search(r"(?<![\w.])" + re.escape(k) + r"(?![\w])", issue)]
+
+
 def format_find_center(r: Dict[str, Any]) -> str:
     """One readable paragraph of a ``find_center`` result."""
     if not r.get("ok"):
         e = r.get("error", {})
         return f"find_center failed: {e.get('message')} - {e.get('hint')}"
-    lines = [f"centre {r.get('center'):.2f} px  (method {r.get('method')}, "
+    used = r.get("method_used") or r.get("method")
+    meth = f"{used}" + (f", requested {r.get('method')}" if r.get("method") and used != r.get("method") else "")
+    lines = [f"centre {r.get('center'):.2f} px  (method {meth}, "
              f"confidence {r.get('confidence', '?')}, score {r.get('confidence_score', '?')})"]
+    if r.get("note"):
+        lines.append(f"note: {r['note']}")
+    if r.get("warning"):
+        lines.append(f"warning: {r['warning']}")
     cc = r.get("cross_check") or {}
     if cc:
         lines.append(f"cross-check pc: {cc.get('pc')}  (difference {cc.get('difference_px')} px)")
