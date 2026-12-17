@@ -62,6 +62,7 @@ ADVANCED = {
     "reconstruction.view_batch", "reconstruction.geometry_path",
     "output.restart", "output.parallel_hdf5", "output.compression_level", "output.ome_zarr",
     "output.lossy", "output.multiscale",
+    "runtime.backend", "runtime.devices",  # device choice is automatic (best free GPU, else CPU); advanced override only
     "runtime.prefetch", "runtime.reader_threads", "runtime.writer_threads", "runtime.kernel_backend",
     "runtime.profile", "runtime.numa", "runtime.local_scratch", "reconstruction.tiling_groups",
     "output.sharding", "output.qc", "output.fsync", "runtime.profile", "distributed",
