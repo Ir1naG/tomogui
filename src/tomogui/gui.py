@@ -5860,6 +5860,11 @@ class TomoGUI(QWidget):
                         return False
                     else:
                         self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
+                        if self._tg_mode():
+                            from .tomograd_backend import error_advice
+                            adv = error_advice(code)
+                            if adv:
+                                self.log_output.append(f'<span style="color:orange;">tomograd (exit {code}): {adv}</span>')
                         return False
                 finally:
                     _cleanup()

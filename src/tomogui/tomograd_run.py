@@ -51,6 +51,9 @@ def _fail(err, code=None) -> int:
         _log(f"{e.get('code', '')}: {e.get('message')}", "ERROR")
         if e.get("hint"):
             _log(f"hint: {e.get('hint')}", "WARNING")
+        from .tomograd_backend import error_advice
+        if error_advice(e.get("code")):
+            _log(error_advice(e.get("code")), "WARNING")
         for line in (e.get("details") or {}).get("log_tail", [])[-10:] if isinstance(e.get("details"), dict) else []:
             _log(f"  {line}", "ERROR")
         return int(code or e.get("exit_code") or 5)
