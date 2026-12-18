@@ -32,3 +32,20 @@ def test_mpi_command_one_block_per_host(monkeypatch, tmp_path):
         assert "distributed.enabled=true" in blk and blk[-1] == "--dry-run"
     local = R.mpi_command("/env/bin/tomograd", "/x/c.yaml", [(None, [0, 2])])
     assert "-H" not in local and "CUDA_VISIBLE_DEVICES=0,2" in local and ":" not in local
+
+
+def test_node_table_dialog_roundtrip():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    from tomogui.gui import NodeTableDialog
+    d = NodeTableDialog(None, "'tomo2:1 #tomo4:1 tomo5:0,1'")
+    assert d.rows() == [(True, "tomo2", "1"), (False, "tomo4", "1"), (True, "tomo5", "0,1")]
+    assert d.spec() == "tomo2:1 #tomo4:1 tomo5:0,1"
+    assert NodeTableDialog.active(d.spec()) == "tomo2:1 tomo5:0,1"
+    assert d.total.text() == "3 rank(s) on 2 host(s)"
+    d.add_row("tomo3", "1", True)
+    assert NodeTableDialog.active(d.spec()) == "tomo2:1 tomo5:0,1 tomo3:1"
+    e = NodeTableDialog(None, "", known_hosts=["tomo1", "tomo2"])
+    assert e.rows() == [(False, "tomo1", ""), (False, "tomo2", "")]

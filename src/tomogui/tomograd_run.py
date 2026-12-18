@@ -184,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hosts", default="",
                    help="full, --gpu-mode nodes: 'host:gpu,gpu host2:gpu' (GPU indices per host; 'host' alone "
                         "= one rank, tomograd picks the GPU); separators: space, '+' or ';'")
+    p.add_argument("--fallback-gpu", default=None,
+                   help="GPU index used when Multi GPU finds at most one usable GPU (TomoGUI's Full GPU box)")
     return p
 
 
@@ -226,10 +228,17 @@ def _idle_gpus():
     """Indices of the idle GPUs of this node (tomograd's own choice: busy GPUs of other users are skipped)."""
     try:
         import torch
-        from tomograd.runtime.device import free_cuda_devices
         n = torch.cuda.device_count()
-        if n == 0:
-            return [], "no CUDA GPU visible"
+    except Exception as e:  # noqa: BLE001
+        return [], f"GPU query failed: {e}"
+    if n == 0:
+        return [], "no CUDA GPU visible"
+    try:
+        from tomograd.runtime.device import free_cuda_devices
+    except ImportError:
+        return [], ("this tomograd is too old to tell idle GPUs from busy ones (update it); not taking every "
+                    "GPU of a shared machine")
+    try:
         return free_cuda_devices(n)
     except Exception as e:  # noqa: BLE001
         return [], f"GPU query failed: {e}"
@@ -544,9 +553,12 @@ def main(argv=None) -> int:
         else:
             idx, reason = _idle_gpus()
             if len(idx) <= 1:
-                _log(f"Multi GPU: only {len(idx)} usable GPU ({reason}); running on one GPU", "WARNING")
-                if idx:
-                    os.environ["CUDA_VISIBLE_DEVICES"] = str(idx[0])
+                one = str(idx[0]) if idx else args.fallback_gpu
+                _log(f"Multi GPU: {len(idx)} usable GPU ({reason}); running on one GPU"
+                     + (f" (GPU {one})" if one is not None else ""), "WARNING")
+                if one is not None:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = str(one)
+                    cmd = [exe, "recon", cfg_path, "--set", "runtime.devices=[0]"] + extra
             elif why:
                 _log(f"Multi GPU without MPI ({why}): one process drives GPUs {idx}, which scales poorly; "
                      "install mpi4py + openmpi for one rank per GPU", "WARNING")
