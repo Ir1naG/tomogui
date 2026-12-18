@@ -8,6 +8,8 @@ def test_parse_hosts():
     assert R.parse_hosts("tomo2:1 tomo3:1+tomo5:0,1,2,3; node7") == [
         ("tomo2", [1]), ("tomo3", [1]), ("tomo5", [0, 1, 2, 3]), ("node7", [])]
     assert R.parse_hosts("") == []
+    assert R.parse_hosts("'tomo2:1 tomo5:1'") == [("tomo2", [1]), ("tomo5", [1])]
+    assert R.parse_hosts('"tomo2:1" `tomo3`') == [("tomo2", [1]), ("tomo3", [])]
     with pytest.raises(ValueError):
         R.parse_hosts("tomo2:x")
 

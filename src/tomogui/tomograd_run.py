@@ -192,7 +192,8 @@ def parse_hosts(spec: str):
     'host' alone -> (host, []) (one rank). Raises ValueError on bad GPU indices."""
     import re
     out = []
-    for item in [x for x in re.split(r"[\s+;]+", spec or "") if x]:
+    spec = re.sub(r"[\'\"`]", " ", spec or "")        # quotes typed around the list or a host
+    for item in [x for x in re.split(r"[\s+;]+", spec) if x]:
         host, _, g = item.partition(":")
         gpus = [int(v) for v in g.split(",") if v.strip()] if g else []
         if not host:
