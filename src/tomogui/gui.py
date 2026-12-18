@@ -1092,6 +1092,13 @@ class TomoGUI(QWidget):
         self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         log_box.addWidget(self.log_tabs, 1)
+        # completion bar of the running reconstruction (tomograd and tomocupy progress lines); hidden when idle
+        self.run_progress = QProgressBar()
+        self.run_progress.setRange(0, 1000)
+        self.run_progress.setTextVisible(True)
+        self.run_progress.setFormat("")
+        self.run_progress.setVisible(False)
+        log_box.addWidget(self.run_progress)
         log_box.addWidget(self.claude.bar)
 
         self.main_vsplit = QSplitter(Qt.Vertical)
@@ -4932,6 +4939,7 @@ class TomoGUI(QWidget):
             elif code != 0:
                 self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
+            self._hide_run_progress()
             if loop is not None:
                 loop.quit()
 
@@ -10405,6 +10413,35 @@ class TomoGUI(QWidget):
         r"^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})(?:,\d+)? - ")
     _PROGRESS_RE = __import__("re").compile(
         r"queue size\s*\d+\s*\|\s*(.*?)\s*\|.*\|\s*([\d.]+)%")
+    # tomograd >= 2026-12: "reconstruction [####----] 50.0% | 1213/2426 slices | 9.8 slices/s | elapsed 2m04s | ETA 2m03s"
+    _TG_PROGRESS_RE = __import__("re").compile(
+        r"(reconstruction|staging pass) \[[#-]*\]\s*([\d.]+)%\s*\|\s*(\d+)/(\d+) (\w+)"
+        r"(?:.*?elapsed ([\dhms?]+))?(?:.*?ETA ([\dhms?]+))?")
+
+    def _show_run_progress(self, name, label, pct, detail=""):
+        """Update the completion bar under the log (``pct`` in 0..100)."""
+        bar = getattr(self, "run_progress", None)
+        if bar is None:
+            return
+        try:
+            bar.setVisible(True)
+            bar.setValue(int(round(10 * max(0.0, min(100.0, pct)))))
+            bar.setFormat(f"{name}: {label} {pct:.1f} %" + (f" | {detail}" if detail else ""))
+        except RuntimeError:          # widget deleted (window closing)
+            pass
+
+    def _hide_run_progress(self):
+        bar = getattr(self, "run_progress", None)
+        if bar is None:
+            return
+        try:
+            if not any(True for _ in (getattr(self, "process", None) or [])):
+                bar.setVisible(False)
+                bar.setValue(0)
+                bar.setFormat("")
+        except RuntimeError:
+            pass
+
     _TOMOCUPY_NOISE_PATTERNS = (
         __import__("re").compile(r"^\s*rm: cannot remove "),
         __import__("re").compile(r"^\s*Downsample factor is \d+\. No resizing applied"),
@@ -10460,9 +10497,25 @@ class TomoGUI(QWidget):
             line = self._ANSI_RE.sub("", raw).rstrip()
             if not line.strip():
                 continue
+            mg = self._TG_PROGRESS_RE.search(line)
+            if mg:
+                label, pct = mg.group(1), float(mg.group(2))
+                detail = f"{mg.group(3)}/{mg.group(4)} {mg.group(5)}"
+                if mg.group(6):
+                    detail += f" | elapsed {mg.group(6)}"
+                if mg.group(7):
+                    detail += f" | ETA {mg.group(7)}"
+                self._show_run_progress(base, label, pct, detail)
+                step = int(pct // 10)
+                if st["pct"].get(label) == step and not show_all:
+                    continue
+                st["pct"][label] = step
+                out.append(("#1a8cff", f"{label} {pct:.0f} % ({detail})"))
+                continue
             m = self._PROGRESS_RE.search(line)
             if m:
                 label, pct = m.group(1) or "progress", float(m.group(2))
+                self._show_run_progress(base, label, pct)
                 step = int(pct // 10)
                 if st["pct"].get(label) == step:
                     continue
