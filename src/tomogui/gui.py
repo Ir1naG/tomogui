@@ -11156,12 +11156,14 @@ class NodeTableDialog(QDialog):
         self.setWindowTitle("Multi node: hosts and GPUs")
         self.resize(460, 320)
         lay = QVBoxLayout(self)
-        info = QLabel("One MPI rank per listed GPU. Needs passwordless ssh between the hosts, the same conda env "
-                      "on every host and the data and Recon Folder on a shared filesystem.")
+        info = QLabel("One MPI rank per GPU; empty GPUs = every idle GPU of the host. Before each run the hosts "
+                      "are checked: unreachable hosts and busy GPUs are skipped and the slices are shared by the "
+                      "rest. Needs passwordless ssh between the hosts, the same conda env on every host and the "
+                      "data and Recon Folder on a shared filesystem.")
         info.setWordWrap(True)
         lay.addWidget(info)
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Use", "Host", "GPUs (e.g. 0,1)"])
+        self.table.setHorizontalHeaderLabels(["Use", "Host", "GPUs (e.g. 0,1; empty = idle ones)"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)

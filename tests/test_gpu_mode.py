@@ -49,3 +49,26 @@ def test_node_table_dialog_roundtrip():
     assert NodeTableDialog.active(d.spec()) == "tomo2:1 tomo5:0,1 tomo3:1"
     e = NodeTableDialog(None, "", known_hosts=["tomo1", "tomo2"])
     assert e.rows() == [(False, "tomo1", ""), (False, "tomo2", "")]
+
+
+def test_plan_layout_skips_unreachable_hosts_and_busy_gpus():
+    smi = "0, 30000, 40960, 95\n1, 300, 40960, 0\n2, 100, 40960, 3\n"
+    probes = {"tomo2": (R._parse_smi(smi), ""), "tomo5": (None, "no answer (timeout)"),
+              "tomo3": (R._parse_smi("0, 70000, 81920, 50\n1, 10, 40960, 0\n"), "")}
+    kept, notes = R.plan_layout([("tomo2", []), ("tomo5", [0, 1]), ("tomo3", [0, 1])], probe=lambda h: probes[h])
+    assert kept == [("tomo2", [1, 2]), ("tomo3", [1])]
+    assert any("tomo5: skipped, no answer" in n for n in notes)
+    assert any("tomo2 GPU 0: skipped, busy" in n for n in notes) and any("tomo3 GPU 0" in n for n in notes)
+    kept, notes = R.plan_layout([("tomo2", [0])], probe=lambda h: probes[h])
+    assert kept == [] and any("no idle GPU" in n for n in notes)
+
+
+def test_mpi_command_never_waits_for_ssh_prompts(monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "ompi_info").write_text("")
+    mr = tmp_path / "bin" / "mpirun"
+    mr.write_text("")
+    monkeypatch.setattr(R, "_mpirun_exe", lambda: str(mr))
+    cmd = R.mpi_command("tomograd", "c.yaml", [("tomo2", [1])])
+    i = cmd.index("plm_rsh_args")
+    assert "BatchMode=yes" in cmd[i + 1] and "ConnectTimeout" in cmd[i + 1]
