@@ -1167,6 +1167,7 @@ class TomoGUI(QWidget):
         self._build_Performance_tab()
         self._build_ai_tab()
         self._build_advanced_config_tab()
+        self._build_fsc_tab()
         self._build_tomograd_tabs()
         # Progress bar
         # self.progress = QProgressBar()
@@ -3336,6 +3337,19 @@ class TomoGUI(QWidget):
             return "fine"
 
         # ===== advanced config tab====
+    def _build_fsc_tab(self):
+        """Resolution tab: Fourier shell correlation of a reconstructed volume (both backends)."""
+        try:
+            from .fsc_tab import FSCTab
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            self.fsc_tab = FSCTab(self)
+            scroll.setWidget(self.fsc_tab)
+            self.tabs.addTab(scroll, "Resolution")
+        except Exception as e:  # noqa: BLE001
+            self.fsc_tab = None
+            self.log_output.append(f'<span style="color:orange;">Resolution (FSC) tab unavailable: {e}</span>')
+
     def _build_advanced_config_tab(self):
         config_tab = QWidget()
         self.tabs.addTab(config_tab, "Advanced Config")
