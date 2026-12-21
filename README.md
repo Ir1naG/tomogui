@@ -78,8 +78,12 @@ of any size; place the region inside the sample.
   optimistic, because neighbouring voxels share noise after filtering or binning. Use it to compare reconstructions.
 * **Criteria**: ½-bit and 1-bit (van Heel & Schatz 2005), 3σ / 2σ, 0.143 (Rosenthal & Henderson 2003; resolution
   of the full-data map from two half-data maps), 0.5.
-* **Pixel size**: sample pixel size of the unbinned projections (filled from the main window) times the
-  reconstruction binning. Results: frequency [µm⁻¹], resolution as the period and as the half period [µm], and the
+* **Selected scan**: the tab fills itself from the scan selected in the Main tab: the volume is that scan's full
+  reconstruction (`<recon folder>/<name>_rec.h5`, `_rec/` TIFFs or `.zarr`), the pixel size comes from the scan's
+  metadata (`objective/resolution`, else detector pixel size / magnification) and the binning from raw width /
+  reconstructed width. It refreshes when the tab is shown after a new selection (manual edits for the same scan are
+  kept); *Use selected scan* refills it.
+* **Pixel size**: sample pixel size of the unbinned projections times the reconstruction binning. Results: frequency [µm⁻¹], resolution as the period and as the half period [µm], and the
   period in pixels. "≤" marks a curve that never crosses (resolution at or beyond the Nyquist limit of the analysis).
 * *Save CSV…* writes the curve and the thresholds. Scripts: `from tomogui.fsc import open_volume, read_roi, evaluate`.
 
