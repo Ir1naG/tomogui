@@ -158,7 +158,7 @@ def test_resolution_tab_computes_and_plots(tmp_path):
     assert "error" not in res and res["mode"] == "pair" and res["roi"][0] == [8, 40]
     t._done(res)
     assert t.table.rowCount() == len(req["criteria"]) and t.csv_btn.isEnabled()
-    assert "µm" in t.table.item(0, 2).text()
+    assert t.table.item(0, 1).text().endswith(("nm", "µm"))
     t.path_b.setText(str(tmp_path / "missing.npy"))
     out.clear()
     w = _Worker(t.request())

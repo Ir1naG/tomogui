@@ -15,12 +15,13 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, 
 
 from . import fsc as F
 
-# fixed colour per criterion (categorical slots 1-6 of the validated default palette; colour follows the
-# criterion, never its position in the selection); thresholds are dashed so they never rely on colour alone
-_COL_LIGHT = {"half_bit": "#257de0", "one_bit": "#f47230", "3sigma": "#00b894", "2sigma": "#f2a600",
-              "0.143": "#ee7fac", "0.5": "#008a17"}
-_COL_DARK = {"half_bit": "#338ced", "one_bit": "#e76624", "3sigma": "#00a888", "2sigma": "#d28e05",
-             "0.143": "#e24d8b", "0.5": "#0aac23"}
+# TomoGUI palette (styles/themes.py and the light/dark colour pairs of gui._LOG_COLORS); fixed colour per criterion
+_THEME = {"bright": {"surf": "#ffffff", "ink": "#000000", "ink2": "#333333", "grid": "#e0e0e0", "accent": "#388E3C"},
+          "dark": {"surf": "#000000", "ink": "#ffffff", "ink2": "#c0c0c0", "grid": "#3c3c3c", "accent": "#66BB6A"}}
+_COL_LIGHT = {"half_bit": "#388E3C", "one_bit": "#0d47a1", "3sigma": "#e65100", "2sigma": "#004d40",
+              "0.143": "#4a148c", "0.5": "#c62828"}
+_COL_DARK = {"half_bit": "#66BB6A", "one_bit": "#64b5f6", "3sigma": "#ffb74d", "2sigma": "#4db6ac",
+             "0.143": "#ce93d8", "0.5": "#ff6b6b"}
 _DEFAULT_ON = ("half_bit", "one_bit", "3sigma", "0.143", "0.5")
 
 
@@ -178,8 +179,8 @@ class FSCTab(QWidget):
         except Exception:  # noqa: BLE001  no matplotlib Qt backend: table only
             self.fig = None
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Criterion", "Frequency", "Resolution (period)", "Half period",
-                                              "Period [px]"])
+        self.table.setHorizontalHeaderLabels(["Criterion", "Resolution", "Half-pitch [px]",
+                                              "Full period", "Frequency"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -189,6 +190,9 @@ class FSCTab(QWidget):
         self.notes.setWordWrap(True)
         lay.addWidget(self.notes)
         self._update_eff()
+        tm = getattr(host, "theme_manager", None)
+        if tm is not None and hasattr(tm, "register_callback"):
+            tm.register_callback(self._on_theme_changed)
 
     # ------------------------------------------------------------------------------------------ helpers
     def _path_row(self, edit: QLineEdit) -> QWidget:
@@ -264,7 +268,7 @@ class FSCTab(QWidget):
     def _done(self, res: Dict[str, Any]):
         self.run_btn.setEnabled(True)
         if "error" in res:
-            self.status.setText(f"<span style='color:#dc3c3d'>✖ {res['error']}</span>")
+            self.status.setText(f"<span style='color:{self._red()}'>✖ {res['error']}</span>")
             return
         self.result = res
         self.csv_btn.setEnabled(True)
@@ -280,56 +284,108 @@ class FSCTab(QWidget):
             log.append(f"FSC {os.path.basename(self.request()['a'].rstrip('/'))}: {best}")
 
     @staticmethod
-    def _res_txt(r: Dict[str, Any]) -> str:
+    @staticmethod
+    def _len(um: float) -> str:
+        """Length in nm below 1 µm, else µm."""
+        return f"{um * 1000:.0f} nm" if um < 1 else f"{um:.3g} µm"
+
+    @classmethod
+    def _res_txt(cls, r: Dict[str, Any]) -> str:
         lim = "≤ " if r["limited"] else ""
-        if r["period_um"]:
-            return f"{lim}{r['period_um']:.3g} µm"
-        return f"{lim}{r['period_px']:.3g} px"
+        if r["half_period_um"]:
+            return lim + cls._len(r["half_period_um"])
+        return f"{lim}{r['period_px'] / 2:.3g} px"
 
     def _fill_table(self, res: Dict[str, Any]):
         px = res["pixel_size_um"]
         self.table.setRowCount(len(res["results"]))
         for i, r in enumerate(res["results"]):
             lim = "≤ " if r["limited"] else ""
-            vals = [r["label"] + (" (Nyquist limit)" if r["limited"] else ""),
-                    f"{r['freq_per_um']:.4g} µm⁻¹" if px else f"{r['freq']:.4g} cycles/px",
-                    f"{lim}{r['period_um']:.4g} µm" if px else "-",
-                    f"{lim}{r['half_period_um']:.4g} µm" if px else "-",
-                    f"{lim}{r['period_px']:.3g}"]
+            vals = [r["label"] + (" (pixel limit of the analysis)" if r["limited"] else ""),
+                    self._res_txt(r),
+                    f"{lim}{r['period_px'] / 2:.3g}",
+                    f"{lim}{self._len(r['period_um'])}" if px else f"{lim}{r['period_px']:.3g} px",
+                    f"{r['freq_per_um']:.4g} µm⁻¹" if px else f"{r['freq']:.4g} cycles/px"]
             for j, v in enumerate(vals):
-                self.table.setItem(i, j, QTableWidgetItem(v))
+                it = QTableWidgetItem(v)
+                if j == 1:
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                self.table.setItem(i, j, it)
 
     def _dark(self) -> bool:
+        tm = getattr(self.host, "theme_manager", None)
+        if tm is not None:
+            try:
+                return tm.get_current_theme() == "dark"
+            except Exception:  # noqa: BLE001
+                pass
         return self.palette().window().color().lightness() < 128
 
+    def _red(self) -> str:
+        return "#ff6b6b" if self._dark() else "#c62828"      # gui._LOG_COLORS["red"]
+
+    def _on_theme_changed(self, *_):
+        if self.result is not None:
+            self._plot(self.result)
+
     def _plot(self, res: Dict[str, Any]):
+        """FSC curve, the selected thresholds, and the resolution (first criterion) marked where the curve falls
+        below its threshold. x axis labelled with the detail size (half-pitch): right = finer."""
         if self.fig is None:
             return
         dark = self._dark()
-        surf, ink, ink2, grid = (("#191919", "#efefef", "#9c9c9c", "#383838") if dark
-                                 else ("#ffffff", "#191919", "#666666", "#e6e6e6"))
+        th = _THEME["dark" if dark else "bright"]
+        surf, ink, ink2, grid = th["surf"], th["ink"], th["ink2"], th["grid"]
         cols = _COL_DARK if dark else _COL_LIGHT
         self.fig.clear()
         self.fig.set_facecolor(surf)
         ax = self.fig.add_subplot(111)
         ax.set_facecolor(surf)
         px = res["pixel_size_um"]
-        x = res["freq_per_um"] if px else res["freq"]
-        for r in res["results"]:
-            k = r["criterion"]
-            ax.plot(x, res["thresholds"][k], ls="--", lw=1.5, color=cols[k], label=r["label"])
+        f = res["freq"]                                    # cycles / pixel
+        for k, r in enumerate(res["results"]):
+            c = r["criterion"]
+            ax.plot(f, res["thresholds"][c], ls="--", lw=1.4 if k == 0 else 1.0, color=cols[c], label=r["label"])
             if not r["limited"]:
-                fx = r["freq_per_um"] if px else r["freq"]
-                yv = float(F.np.interp(r["freq"], res["freq"], res["thresholds"][k]))
-                ax.plot([fx], [yv], "o", ms=7, color=cols[k], mec=surf, mew=2, zorder=5)
-        ax.plot(x, res["fsc"], lw=2, color=ink, label="FSC" if res["mode"] == "pair" else "FSC (split)", zorder=4)
+                yv = float(F.np.interp(r["freq"], f, res["thresholds"][c]))
+                ax.plot([r["freq"]], [yv], "o", ms=7 if k == 0 else 5, color=cols[c], mec=surf, mew=1.5, zorder=5)
+        ax.plot(f, res["fsc"], lw=2.2, color=ink, label="FSC" if res["mode"] == "pair" else "FSC (split)", zorder=4)
+        r0 = res["results"][0]
+        if not r0["limited"]:
+            ax.axvline(r0["freq"], color=cols[r0["criterion"]], lw=1, zorder=2)
+            ax.text(r0["freq"], 0.62, f" resolution ({r0['label']})\n {self._res_txt(r0)}", color=ink, fontsize=9,
+                    fontweight="bold", va="bottom")
+        else:
+            ax.text(0.98, 0.95, "curve stays above the threshold: resolution at or below the pixel limit "
+                    "(or artefacts common to both volumes)", transform=ax.transAxes, ha="right", va="top",
+                    fontsize=8, color=ink, wrap=True)
+        nyq = res["nyquist"]
+        # ticks: detail size (half-pitch = 1 / (2 f)) in nm, or in pixels without a pixel size
+        if px:
+            cand = [2000, 1000, 500, 300, 200, 100, 70, 50, 40, 30, 25, 20, 15, 12, 10, 8, 6, 5]
+            to_f = lambda h_nm: px * 1000 / (2 * h_nm)        # noqa: E731  cycles/pixel of a half-pitch in nm
+            unit = "nm"
+        else:
+            cand = [64, 32, 16, 8, 6, 4, 3, 2, 1.5, 1]
+            to_f = lambda h_px: 1 / (2 * h_px)                 # noqa: E731
+            unit = "px"
+        ticks, last = [], -1.0
+        for h in cand:
+            q = to_f(h)
+            if 0.05 * nyq <= q <= nyq * 1.0001 and q - last >= 0.07 * nyq:
+                ticks.append(h)
+                last = q
+        ax.set_xticks([to_f(h) for h in ticks])
+        ax.set_xticklabels([f"{h:g}" for h in ticks])
+        ax.set_xlim(0, nyq * 1.01)
         ax.set_ylim(-0.1, 1.05)
-        ax.set_xlim(0, x[-1] * 1.02)
-        ax.set_xlabel("spatial frequency [µm⁻¹]" if px else "spatial frequency [cycles/pixel]", color=ink2)
-        ax.set_ylabel("correlation", color=ink2)
+        ax.set_xlabel(f"size of the finest detail (half-pitch) [{unit}]   →  finer", color=ink2)
+        ax.set_ylabel("FSC (agreement of the two volumes)", color=ink2, fontsize=8)
         ax.tick_params(colors=ink2, labelsize=8)
-        for s in ax.spines.values():
-            s.set_color(grid)
+        for sp in ax.spines.values():
+            sp.set_color(grid)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.grid(True, color=grid, lw=0.6)
@@ -337,18 +393,9 @@ class FSCTab(QWidget):
         leg = ax.legend(fontsize=8, frameon=False, ncol=2, loc="upper right")
         for t in leg.get_texts():
             t.set_color(ink)
-        if px:  # labels on top: the period of a few round frequencies (same scale, no second axis)
-            fmax = float(x[-1])
-            cand = [p * 10.0 ** e for e in range(-3, 5) for p in (1, 2, 5)]
-            per = [d for d in cand if 1.0 / d <= fmax and 1.0 / d >= fmax * 0.08][-6:]
-            top = ax.twiny()
-            top.set_xlim(ax.get_xlim())
-            top.set_xticks([1.0 / d for d in per])
-            top.set_xticklabels([f"{d:g}" for d in per])
-            top.set_xlabel("period [µm]", color=ink2, fontsize=8)
-            top.tick_params(colors=ink2, labelsize=7)
-            for s_ in top.spines.values():
-                s_.set_visible(False)
+        self.canvas.setToolTip("Black curve: agreement of the two volumes for details of each size (left coarse, "
+                               "right fine). Dashed: thresholds. Resolution = where the curve falls below the "
+                               "threshold (dot and vertical line), as half-pitch.")
         self.canvas.draw_idle()
 
     def save_csv(self):
@@ -362,4 +409,4 @@ class FSCTab(QWidget):
                 F.to_csv(self.result, p)
                 self.status.setText(f"saved {p}")
             except Exception as e:  # noqa: BLE001
-                self.status.setText(f"<span style='color:#dc3c3d'>✖ {e}</span>")
+                self.status.setText(f"<span style='color:{self._red()}'>✖ {e}</span>")
