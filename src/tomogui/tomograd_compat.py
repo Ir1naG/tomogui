@@ -297,7 +297,7 @@ def compat_notes(cmd: Sequence[str]) -> List[str]:
 
     # ---- geometry / output
     if f.get("--file-type") == "double_fov":
-        mode = str(f.get("--double-fov-mode", "pad"))
+        mode = str(f.get("--double-fov-mode", "auto"))   # the CLI default
         notes.append(DOUBLE_FOV_NOTES.get(mode, DOUBLE_FOV_NOTES["pad"]))
     if f.get("--save-format") == "h5sino":
         notes.append("--save-format h5sino (preprocessed sinograms) is not supported; writing h5 (virtual) instead")

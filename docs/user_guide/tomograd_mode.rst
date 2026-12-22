@@ -393,7 +393,11 @@ path. On a cluster (Polaris, Aurora, ...) run it with the tomograd CLI::
 
 The export uses the parameter tabs (an Advanced Config text is not exported)
 and needs a ``tomograd-tomocupy`` with ``--export-config`` (tomograd 2026-12 or
-later). With backend ``tomograd`` use the Run tab's **Save config for CLI**
+later). Options that only the adapter implements (column crop, projection
+range / blocked views, bright ratio, linear flats) have no tomograd config
+equivalent: the export then fails and the log lists them. The double-FOV choice
+becomes ``geometry.double_fov: fold|pad``; with the axis in the left half the
+native run keeps tomograd's orientation (TomoCuPy turns that slice by 180 deg). With backend ``tomograd`` use the Run tab's **Save config for CLI**
 instead.
 
 From the command line, ``tomogui-cli ... --backend tomograd-tomocupy`` applies
