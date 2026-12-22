@@ -78,6 +78,62 @@ def test_default_save_format_is_one_h5_file_for_full_only():
     assert "--save-format" not in with_conf          # the config file decides
 
 
+def _conf(tmp_path, body, name="full.conf"):
+    f = tmp_path / name
+    f.write_text(body)
+    return str(f)
+
+
+@pytest.mark.parametrize("gui, cli", [("h5", "h5nolinks"), ("h5links", "h5")])
+def test_config_file_save_format_translated(tmp_path, gui, cli):
+    # Advanced Config: the save format comes from the config file, which tomograd-tomocupy reads itself
+    conf = _conf(tmp_path, f"[general]\nverbose = True\n\n[reconstruction]\nsave-format = {gui}\nnsino = 0.5\n")
+    out = TC.adapt_cmd(_cmd(TG, "--config", conf), "tomograd-tomocupy")
+    assert TC.parse_flags(out)["--save-format"] == cli          # the command line wins over the file
+    assert out.count("--save-format") == 1
+    tcu = TC.adapt_cmd(_cmd(TCU, "--config", conf), "tomocupy")
+    assert "--save-format" not in tcu                          # TomoCuPy reads the file unchanged
+
+
+def test_config_file_other_values_and_defaults(tmp_path):
+    tiff = _conf(tmp_path, "[reconstruction]\nsave-format = tiff\n", "tiff.conf")
+    assert "--save-format" not in TC.adapt_cmd(_cmd(TG, "--config", tiff), "tomograd-tomocupy")
+    none = _conf(tmp_path, "[reconstruction]\nsave-format = None\nnsino = 0.5\n", "none.conf")
+    full = TC.adapt_cmd(_cmd(TG, "--config", none), "tomograd-tomocupy")
+    assert TC.parse_flags(full)["--save-format"] == TC.DEFAULT_SAVE_FORMAT_TOMOGRAD   # TomoCuPy's one-file default
+    trial = TC.adapt_cmd(_cmd(TG, "--config", none, rtype="try"), "tomograd-tomocupy")
+    assert "--save-format" not in trial
+    # the command line overrides the file
+    h5 = _conf(tmp_path, "[reconstruction]\nsave-format = h5\n", "h5.conf")
+    out = TC.adapt_cmd(_cmd(TG, "--config", h5, "--save-format", "zarr"), "tomograd-tomocupy")
+    assert TC.parse_flags(out)["--save-format"] == "zarr"
+
+
+def test_config_file_double_fov_keeps_mode(tmp_path):
+    conf = _conf(tmp_path, "[file-reading]\nfile-type = double_fov\n")
+    out = TC.adapt_cmd(_cmd(TG, "--config", conf, "--double-fov-mode", "fold"), "tomograd-tomocupy")
+    assert TC.parse_flags(out)["--double-fov-mode"] == "fold"
+    assert any("fold" in n for n in TC.compat_notes(out))
+
+
+def test_config_flags_reading(tmp_path):
+    conf = _conf(tmp_path, "[general]\nverbose = True\nconfig-update = False\n[retrieve-phase]\n"
+                           "retrieve-phase-W = 0.0002\nretrieve-phase-method = paganin\npre-processing = False\n"
+                           "energy = \n")
+    f = TC.config_flags(conf)
+    assert f["--verbose"] is True and "--config-update" not in f and "--energy" not in f
+    assert f["--retrieve-phase-W"] == "0.0002" and f["--pre-processing"] == "False"
+    assert TC.config_flags(str(tmp_path / "missing.conf")) is None
+    assert TC.effective_flags(_cmd(TG, "--config", conf, "--retrieve-phase-method", "none"))[
+        "--retrieve-phase-method"] == "none"
+
+
+def test_notes_include_config_file_options(tmp_path):
+    conf = _conf(tmp_path, "[remove-stripe]\nremove-stripe-method = ti\n[reconstruction]\nsave-format = h5sino\n")
+    notes = TC.compat_notes(TC.adapt_cmd(_cmd(TG, "--config", conf), "tomograd-tomocupy"))
+    assert any("Titarenko" in n for n in notes) and any("h5sino" in n for n in notes)
+
+
 def test_bookkeeping_flags_dropped_for_tomograd():
     cmd = _cmd(TG, "--save-test-results", "--bin-infer-cache-preprocessed", "--nsino", "0.5", rtype="try")
     out = TC.adapt_cmd(cmd, "tomograd-tomocupy")
@@ -296,6 +352,18 @@ def test_gui_adapts_and_warns_for_tomograd(gui):
     n = log.count("Titarenko")
     g._adapt_backend_cmd(cmd)                                 # same list again: not repeated
     assert g.log_output.toPlainText().count("Titarenko") == n
+
+
+def test_gui_translates_advanced_config_for_tomograd(gui, tmp_path):
+    # Enable config (Advanced Config tab): the command carries --config; its save format is translated too
+    g = gui
+    g.recon_backend_box.setCurrentText("tomograd-tomocupy")
+    g.tomograd_exe_input.setText(TG)
+    conf = _conf(tmp_path, "[reconstruction]\nsave-format = h5\n[remove-stripe]\nremove-stripe-method = ti\n")
+    g._tg_notes_last = (None, 0.0)
+    out = g._adapt_backend_cmd(_cmd(TG, "--config", conf))
+    assert TC.parse_flags(out)["--save-format"] == "h5nolinks"
+    assert "Titarenko" in g.log_output.toPlainText()
 
 
 def test_ai_cor_needs_no_model_with_tomograd(gui):

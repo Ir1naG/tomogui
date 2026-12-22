@@ -559,6 +559,16 @@ def test_every_schema_key_has_a_widget(app):
         assert k in p.fields, k
     assert "input.mosaic" in p.groups
     assert p.fields["output.fsync"].spec.kind == "choice"     # auto | true | false (Union[bool, str])
+    # geometry.double_fov: off | fold | pad (schema x-choices / x-choice-labels); true (= pad) loads as pad
+    dfov = p.fields["geometry.double_fov"]
+    assert dfov.spec.choices == [False, "fold", "pad"] and dfov.spec.labels == ["off", "fold", "pad"]
+    assert [dfov.widget.itemText(i) for i in range(dfov.widget.count())] == ["off", "fold", "pad"]
+    dfov.set(True)
+    assert dfov.get() == "pad" and dfov.widget.currentText() == "pad"
+    dfov.set("fold")
+    assert dfov.get() == "fold"
+    dfov.reset()
+    assert dfov.get() is False
     assert "xccl" in p.fields["distributed.device_comm"].spec.choices
     assert {"auto", "on", "off"} <= set(p.fields["reconstruction.tiling"].spec.choices)
 

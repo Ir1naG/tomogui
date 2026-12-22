@@ -87,6 +87,7 @@ class FieldSpec:
     length: Optional[int] = None     # kind == numbers: required number of elements (None: any)
     item_type: str = "number"        # kind == numbers: number | integer
     is_path: bool = False            # a file / directory path: browse button, made absolute
+    labels: List[str] = field(default_factory=list)   # kind == choice: display text per choice (schema x-choice-labels)
 
     def numbers_hint(self) -> str:
         """Element order of a fixed-length number list (e.g. ASTRA vector rows)."""
@@ -169,6 +170,14 @@ def _field_from_schema(key: str, p: Dict[str, Any]) -> Optional[FieldSpec]:
     desc = p.get("description", "") or ""
     unit = p.get("x-unit")
     default = p.get("default")
+    if isinstance(p.get("x-choices"), list) and p["x-choices"]:
+        # curated choices with display labels (geometry.double_fov: false | fold | pad shown as off | fold | pad;
+        # the synonym true = pad is left out of the list)
+        labels = p.get("x-choice-labels")
+        choices = list(p["x-choices"])
+        return FieldSpec(key, name, "choice", default=default, choices=choices,
+                         labels=[str(x) for x in labels] if isinstance(labels, list) and len(labels) == len(choices) else [],
+                         nullable=any(v.get("type") == "null" for v in p.get("anyOf", [])), unit=unit, description=desc)
     if "anyOf" in p:
         variants = p["anyOf"]
         for v in variants:

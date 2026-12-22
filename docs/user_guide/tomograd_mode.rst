@@ -150,6 +150,10 @@ Geometry
    stored angle is shown (it is not saved: each file uses its own). Centre finding
    uses the geometry of these tabs (tomograd switches to a geometry-aware method
    for non-parallel geometries; its notes and warnings appear in the log).
+   **double fov** (``geometry.double_fov``, 360° scans with the axis near a
+   detector edge) is a choice *off / fold / pad*: ``fold`` reconstructs half the
+   views on the folded width, ``pad`` is TomoCuPy's pad360 (taper and zero-pad to
+   twice the width). A loaded config with ``double_fov: true`` shows as ``pad``.
 
    .. image:: /_static/screenshots/tomograd_tab_geometry.png
       :width: 70%
@@ -268,8 +272,15 @@ the tabs exactly as for TomoCuPy, then:
   folder); ``tomograd-tomocupy`` implements TomoCuPy 1.0.4's, so TomoGUI
   passes ``h5`` as ``h5nolinks`` and ``h5links`` as ``h5``. With the
   ``--save-format`` row unticked, a Full gets ``--save-format h5nolinks``
-  (TomoCuPy's default: one ``<scan>_rec.h5``), unless an Advanced Config file is
-  used (the file decides).
+  (TomoCuPy's default: one ``<scan>_rec.h5``).
+* **Advanced Config files** (*Enable config*) are translated the same way.
+  ``tomograd-tomocupy`` reads the ``--config`` file itself, so TomoGUI reads it
+  first: a ``save-format = h5`` / ``h5links`` in the file is passed again,
+  translated, on the command line (which wins over the file, as in TomoCuPy),
+  a Full whose file sets no save format gets ``h5nolinks``, a
+  ``file-type = double_fov`` in the file keeps the GUI's double-FOV mode, and
+  the options of the file appear in the notes below. A config path that exists
+  only on the remote machine cannot be read here and is passed unchanged.
 * **AI Reco / AI COR** need no model files: tomograd reconstructs the try
   candidates and writes the sharpest (histogram entropy) to
   ``center_of_rotation.txt``. The AI COR tab's model and inference fields are
@@ -339,7 +350,8 @@ prints the same warnings when it runs.
    * - Performance threads / ``--nproj-per-chunk``
      - accepted without effect
    * - Advanced Config (``--config`` file)
-     - read by ``tomograd-tomocupy`` (TomoCuPy 1.0.4 sections)
+     - read by ``tomograd-tomocupy`` (TomoCuPy 1.0.4 sections); save format
+       translated and options noted as for the tabs
 
 Double field of view (360°, axis near the edge)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

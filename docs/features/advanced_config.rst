@@ -16,7 +16,10 @@ Controls
    the matching editor to TomoCuPy as ``--config`` (written to a
    temporary ``temp_*.conf`` in the data folder). Only the reconstruction
    type, file name and COR come from the GUI; the parameter tabs are
-   ignored. AI Reco still adds its AI COR flags.
+   ignored. AI Reco still adds its AI COR flags. With the
+   ``tomograd-tomocupy`` backend the file's save format is translated to
+   tomograd's names and its options are checked like the tabs' (see
+   :doc:`/user_guide/tomograd_mode`, *What reaches tomograd*).
 
 **Try / Full config editors**
    Two text editors, one for Try and one for Full, holding TomoCuPy

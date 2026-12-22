@@ -9,7 +9,10 @@ notes shown in the GUI log when an option is approximated or ignored there:
   tomograd the save format names of current TomoCuPy (``h5`` = one file,
   ``h5links`` = virtual dataset) are mapped to TomoCuPy 1.0.4's, which
   ``tomograd-tomocupy`` implements (``h5nolinks`` / ``h5``), and TomoGUI's
-  bookkeeping flags tomograd has no use for are dropped.
+  bookkeeping flags tomograd has no use for are dropped. Options set in a
+  ``--config`` file (the Advanced Config tab) count too: the file is read
+  (:func:`config_flags`) and a value that needs translating is passed again,
+  translated, on the command line, which wins over the file as in TomoCuPy.
 * :func:`compat_notes` - one message per option that tomograd maps
   approximately or ignores, using the CLI's own tables
   (``tomograd.compat.tomocupy_cli``) when tomograd is importable here, else a
@@ -174,6 +177,41 @@ def exe_name(cmd: Sequence[str]) -> Optional[str]:
     return None
 
 
+def config_flags(path) -> Optional[dict]:
+    """``{"--flag": value}`` of a TomoCuPy config file as ``tomograd-tomocupy`` (and TomoCuPy's ``config_to_list``)
+    reads it: every ``name = value`` of every section; empty and ``None`` values are skipped; a flag without a value
+    is set by ``True`` and absent for anything else. ``None`` when the file cannot be read here (e.g. a path that
+    exists only on the remote machine that runs the reconstruction)."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str                      # keep the case (retrieve-phase-W, FFratio)
+    try:
+        if not cp.read([str(path)]):
+            return None
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return None
+    out: dict = {}
+    for section in cp.sections():
+        for name, value in cp.items(section):
+            value = str(value).strip()
+            if value in ("", "None"):
+                continue
+            flag = "--" + name
+            if flag in _STORE_TRUE:
+                if value == "True":
+                    out[flag] = True
+                continue
+            out[flag] = value
+    return out
+
+
+def effective_flags(cmd: Sequence[str]) -> dict:
+    """The options ``cmd`` runs with: the values of its ``--config`` file overridden by the command line."""
+    flags = parse_flags(cmd)
+    conf = config_flags(flags["--config"]) if isinstance(flags.get("--config"), str) else None
+    return {**(conf or {}), **flags}
+
+
 # --------------------------------------------------------------------------- per-backend translation
 def double_fov_args(choice: str) -> List[str]:
     """Flags of the tomograd double-FOV choice: ``off`` -> none, else ``--file-type double_fov --double-fov-mode X``."""
@@ -195,13 +233,18 @@ def adapt_cmd(cmd: Sequence[str], backend: str) -> List[str]:
         # TomoCuPy (and TomoGUI's own tomograd runner) never get the tomograd-tomocupy extensions
         return strip_flags(cmd, TOMOGRAD_ONLY_FLAGS)
     flags = parse_flags(cmd)
+    conf_path = flags.get("--config")
+    conf = config_flags(conf_path) if isinstance(conf_path, str) else {}
+    eff = {**(conf or {}), **flags}           # the command line wins over the config file
     cmd = strip_flags(cmd, DROPPED_FOR_TOMOGRAD)
-    if flags.get("--file-type") != "double_fov":
+    if eff.get("--file-type") != "double_fov":
         cmd = strip_flags(cmd, ["--double-fov-mode"])
-    sf = flags.get("--save-format")
+    sf = eff.get("--save-format")
     if isinstance(sf, str) and sf in SAVE_FORMAT_TO_TOMOGRAD:
+        # also a value from the config file: passed again, translated, on the command line
         cmd = set_flag(cmd, "--save-format", SAVE_FORMAT_TO_TOMOGRAD[sf])
-    elif sf is None and "--config" not in flags and flags.get("--reconstruction-type", "try") == "full":
+    elif sf is None and conf is not None and eff.get("--reconstruction-type", "try") == "full":
+        # (an unreadable config file may set it: left alone then)
         cmd = cmd + ["--save-format", DEFAULT_SAVE_FORMAT_TOMOGRAD]
     return cmd
 
@@ -216,9 +259,10 @@ def _num(v, default=0.0) -> float:
 def compat_notes(cmd: Sequence[str]) -> List[str]:
     """What ``tomograd-tomocupy`` does differently from TomoCuPy for ``cmd`` (the command line as passed to
     tomograd, i.e. after :func:`adapt_cmd`): one message per approximated or ignored option, with the CLI's
-    wording. Errors (laminography) are prefixed with ``"error: "``."""
+    wording. Errors (laminography) are prefixed with ``"error: "``. Options of the ``--config`` file count as well
+    (overridden by the command line)."""
     T = cli_tables()
-    f = parse_flags(cmd)
+    f = effective_flags(cmd)
     notes: List[str] = []
     sub = None
     for i, t in enumerate(cmd):

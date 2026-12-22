@@ -154,8 +154,9 @@ class FieldWidget:
             w = QComboBox()
             if s.nullable or s.default is None:
                 w.addItem("(none)" if s.nullable else "(default)", None)
-            for c in s.choices:
-                w.addItem(_fmt(c).lower() if isinstance(c, bool) else str(c), c)
+            for i, c in enumerate(s.choices):
+                label = s.labels[i] if i < len(s.labels) else (_fmt(c).lower() if isinstance(c, bool) else str(c))
+                w.addItem(label, c)
             if s.editable:
                 w.setEditable(True)
                 w.setInsertPolicy(QComboBox.NoInsert)
@@ -213,6 +214,8 @@ class FieldWidget:
                 w.setValue(0)
         elif isinstance(w, QComboBox):
             idx = _find_data(w, value)
+            if idx < 0 and value is True and "pad" in s.choices:
+                idx = _find_data(w, "pad")          # geometry.double_fov: true is a synonym of pad
             if idx < 0 and value is not None:
                 w.addItem(_fmt(value), value)      # value outside the declared choices
                 idx = w.count() - 1
