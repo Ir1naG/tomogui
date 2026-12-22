@@ -66,6 +66,22 @@ path field → `$TOMOCUPY_EXE` → `PATH` → `~/miniconda3/envs/tomocupy/bin/to
 A TomoGUI installed in the TomoCuPy env is unchanged (no tomograd entry).
 Details: [docs/user_guide/tomograd_mode.rst](docs/user_guide/tomograd_mode.rst).
 
+Backend `tomograd-tomocupy` keeps the TomoCuPy tabs and runs tomograd's
+TomoCuPy-compatible CLI (TomoCuPy's file layout, so View / batch / TomoLog are
+unchanged). TomoGUI translates the save format names (`h5` → `h5nolinks`,
+`h5links` → `h5`), lists in the log every option tomograd approximates or
+ignores (stripe removal fw/ti/vo-all, AI COR without a model, beam hardening,
+...), and offers:
+
+* **double FOV (360°)** on the Reconstruction tab: `off | auto | fold | pad`
+  (`--file-type double_fov --double-fov-mode X`; fold = interpolated opposite
+  views, half the views, ~1.4 % from pad; pad = TomoCuPy's pad360);
+* **Export tomograd YAML** (Main tab): the current Full parameters as a
+  standalone tomograd config (`--export-config`) for `tomograd recon FILE.yaml`
+  on HPC clusters.
+
+Neither flag is ever passed to TomoCuPy.
+
 ## Resolution tab (FSC)
 
 Fourier shell correlation of a reconstructed volume, for TomoCuPy and tomograd output alike (TIFF slice folder,
